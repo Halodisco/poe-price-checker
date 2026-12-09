@@ -19,7 +19,7 @@ Each part below is the code of one former file. THIS file is the one to edit: th
 """
 import os, subprocess, sys, types
 
-VERSION = "1.0.0"
+VERSION = "1.0.1"
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 _PARTS = {}
@@ -1593,6 +1593,8 @@ def _check(text, league, rate, me=""):
         return dict(base.gem_check(text, league, rate), _text=text)
     if re.search(r"^Rarity:\s*(Divination Card|Currency)\s*$", text, re.M) or re.search(r"^Item Class:\s*(Divination Cards|Stackable Currency)", text, re.M):
         return exchange_price(text, league, rate)
+    if re.search(r"^Item Class:\s*Viscera\s*$", text, re.M):
+        return viscera_check(text, league, rate, me)
     load_stats()
     it = base.parse_item(text)          # name, base, class, defences (at 20% quality), weapon DPS, links, corruption
     base.at_20_quality(it)
@@ -1863,6 +1865,122 @@ def exchange_price(text, league, rate):
     return out
 
 
+# ------------------------------------------------------------------------------------------------------------- Viscera (3.30)
+# Wickerman body parts ("Item Class: Viscera"): no rarity, a slot line (Torso / Head / Arm / Leg) and fixed implicit mods. The trade site
+# lists them by base type ("Elemental Essence"); the tier word in the name ("Lesser ...") is not a type there, so listings are kept only
+# when their name is exactly mine. Each roll is searched as mine -1 / +1 (your request, 2026-12-09) and the listings are shown per roll.
+VISCERA_STEP = 1
+_viscera_types, _cur_rates = [], {}
+
+
+def viscera_types():
+    if not _viscera_types:
+        g = next((g for g in base.call("GET", "/api/trade/data/items")["result"] if g.get("id") == "viscera"), {"entries": []})
+        _viscera_types.extend(sorted({e["type"] for e in g["entries"] if e.get("type")}, key=len, reverse=True))
+    return _viscera_types
+
+
+def currency_chaos(league):
+    """{trade currency id: chaos each} from poe.ninja (cheap items are often listed in alch / alt / ...); read again after 30 minutes."""
+    hit = _cur_rates.get(league)
+    if hit and time.time() - hit[0] < 1800:
+        return hit[1]
+    rates = {"chaos": 1.0}
+    try:
+        req = urllib.request.Request("https://poe.ninja/poe1/api/economy/exchange/current/overview?league=%s&type=Currency" % urllib.parse.quote(league),
+                                     headers={"User-Agent": base.UA, "Accept": "application/json"})
+        with urllib.request.urlopen(req, timeout=15) as r:
+            d = json.load(r)
+        for line in d.get("lines", []):
+            if line.get("id") and line.get("primaryValue"):
+                rates[line["id"]] = float(line["primaryValue"])
+    except Exception:
+        pass
+    _cur_rates[league] = (time.time(), rates)
+    return rates
+
+
+def any_to_chaos(price, rate, league):
+    if price.get("currency") == "divine":
+        return price["amount"] * rate
+    each = currency_chaos(league).get(price.get("currency"))
+    return price["amount"] * each if each else None
+
+
+def viscera_check(text, league, rate, me=""):
+    lines = [l.strip() for l in text.splitlines() if l.strip()]
+    i = next(n for n, l in enumerate(lines) if l.startswith("Item Class:"))
+    name = next(l for l in lines[i + 1:] if not l.startswith("Rarity:"))
+    after = lines[lines.index(name) + 1:]
+    slot = after[1] if len(after) > 1 and after[0].startswith("--") and not after[1].startswith("--") else ""
+    ilvl = next((l.split(":", 1)[1].strip() for l in lines if l.startswith("Item Level:")), "?")
+    btype = next((t for t in viscera_types() if name == t or name.endswith(" " + t)), name)
+    load_stats()
+    it = {"class": "Viscera", "rarity": "Normal"}
+    rolls, stats, unmatched = [], [], []
+    for m in parse_mods(text):
+        if m["kind"] not in ("implicit", "explicit") or m["value"] is None:
+            continue
+        kind = "implicit" if m["kind"] == "implicit" else "explicit"
+        ids, mask, sign = stat_ids(it, m["key"], kind)
+        if not ids:
+            unmatched.append(m["line"])
+            continue
+        v = m["value"] * sign
+        stats.append({"id": ids[0], "value": {"min": v - VISCERA_STEP, "max": v + VISCERA_STEP}})
+        rolls.append((m["key"], v))
+    q = {"status": {"option": "securable"}, "type": btype, "stats": [{"type": "and", "filters": stats}],
+         "filters": {"type_filters": {"filters": {"category": {"option": "viscera"}}}}}
+    res = base.call("POST", "/api/trade/search/" + urllib.parse.quote(league), {"query": q, "sort": {"price": "asc"}})
+    mine = {a.strip().lower() for a in me.split(",") if a.strip()}
+    now, listings = datetime.now(timezone.utc), []
+    ids = res.get("result", [])[:20]
+    for k in range(0, len(ids), 10):
+        for r in base.call("GET", "/api/trade/fetch/%s?query=%s" % (",".join(ids[k:k + 10]), res["id"]))["result"]:
+            lst, item = r.get("listing") or {}, r.get("item") or {}
+            if not lst.get("price") or (lst.get("account") or {}).get("name", "").lower() in mine or item.get("typeLine") != name:
+                continue
+            c = any_to_chaos(lst["price"], rate, league)
+            if c is None:
+                continue
+            first = next(iter((item.get("implicitMods") or []) + (item.get("explicitMods") or [])), None)
+            desc = first.get("description", "") if isinstance(first, dict) else str(first or "")
+            nums = [float(x) for x in re.findall(r"\d+(?:\.\d+)?", desc)]
+            cur = lst["price"]["currency"]
+            shown = None if cur in ("chaos", "divine") else "%g %s (%.2gc)" % (lst["price"]["amount"], cur, c)
+            listings.append({"text": "%g %s" % (lst["price"]["amount"], cur), "chaos": c, "shown": shown,
+                             "roll": sum(nums) / len(nums) if nums else None, "instant": "fee" in lst,
+                             "age_days": (now - datetime.fromisoformat(lst["indexed"].replace("Z", "+00:00"))).days})
+    listings.sort(key=lambda l: l["chaos"])
+    my = rolls[0][1] if rolls else None
+    same = [l for l in listings if my is not None and l["roll"] is not None and abs(l["roll"] - my) < 0.5]
+    pick = same if len(same) >= 2 else listings
+    for l in pick[:3]:
+        l["used"] = True
+    for l in listings:
+        d = None if my is None or l["roll"] is None else l["roll"] - my
+        l["note"] = "%g%% roll (%s)" % (l["roll"], "same as yours" if d is not None and abs(d) < 0.5 else "%+g" % d) if l["roll"] is not None else ""
+    out = {"name": name, "base": "%s Viscera, item level %s" % (slot or "?", ilvl), "listings": listings, "total": res.get("total", 0),
+           "summary": "%s, roll %s" % (name, ", ".join("%g-%g" % (v - VISCERA_STEP, v + VISCERA_STEP) for _, v in rolls) or "any"),
+           "level": "viscera", "ignored": [], "unmatched": unmatched, "dead": [], "left_out": [], "_text": text,
+           "link": "https://www.pathofexile.com/trade/search/%s/%s" % (urllib.parse.quote(league), res.get("id", ""))}
+    if not pick:
+        out["suggested_chaos"] = None
+        return out
+    top3 = [l["chaos"] for l in pick[:3]]
+    out["suggested_chaos"] = round(sorted(top3)[len(top3) // 2], 1)
+    by_roll = {}
+    for l in listings:
+        if l["roll"] is not None:
+            by_roll.setdefault(l["roll"], []).append(l["chaos"])
+    out["notes"] = "cheapest per roll: " + ", ".join("%g%%: %s (%d)" % (r, fmt(min(cs), rate) if min(cs) >= 1 else "%.2gc" % min(cs), len(cs))
+                                                    for r, cs in sorted(by_roll.items()))
+    out["source"] = "same roll as yours" if pick is same else "rolls within ±%d (none at yours)" % VISCERA_STEP
+    out["confidence"] = "High" if len(same) >= 5 else "Medium" if len(same) >= 2 else "Low"
+    out["low_conf"] = "" if len(same) >= 2 else "fewer than 2 listed with exactly your roll"
+    return out
+
+
 # ------------------------------------------------------------------------------------------------------------- overlay hooks
 def check(text, league, *args, **kwargs):
     """Price check for the overlay: check(text, league, rate, accounts); logged, and put on the watch list for `track`."""
@@ -2091,7 +2209,7 @@ BG, FG, DIM, GOLD, GREEN, WARN, LINE = "#161c26", "#d8dde6", "#8a94a6", "#e6c36a
 
 # ---------------------------------------------------------------- formatting (no GUI, easy to test)
 def fmt_price(c, rate):
-    return "%.2f div (%dc)" % (c / rate, round(c)) if c >= rate else "%dc" % round(c)
+    return "%.2f div (%dc)" % (c / rate, round(c)) if c >= rate else "%dc" % round(c) if c >= 1 else "%.2gc" % c
 
 
 def ago(days):
@@ -2158,13 +2276,13 @@ def build_content(out, rate):
     rows = sorted((l for l in out.get("listings", []) if l.get("chaos") is not None), key=lambda l: l["chaos"])[:10]
     # price strip: each listing as a tick (green = the 3 the price comes from)
     c["strip"] = [(l["chaos"], GOLD if l.get("cap") else GREEN if l.get("used") else (WARN if (l.get("more_mods") or l.get("bait")) else DIM)) for l in rows]
-    tag = lambda l: ("bait, skipped" if l.get("bait") else "better (%s), price set under it" % l.get("why", "more mods") if l.get("cap")
+    tag = lambda l: (l["note"] if l.get("note") else "bait, skipped" if l.get("bait") else "better (%s), price set under it" % l.get("why", "more mods") if l.get("cap")
                      else "better: %s" % (l.get("why") or "more mods") if l.get("more_mods")
                      else ("close match" + ("" if l.get("instant", True) else ", in person")) if l.get("close")
                      else "about %d%% weaker than yours" % l["weaker"] if l.get("weaker")
                      else "" if l.get("instant", True) else "in person")
     # (price, age, tag, price colour): green = the 3 the price comes from; the tag says why a listing is different from mine
-    c["rows"] = [(fmt_price(l["chaos"], rate), ago(l.get("age_days", 0)), tag(l),
+    c["rows"] = [(l["shown"] if l.get("shown") else fmt_price(l["chaos"], rate), ago(l.get("age_days", 0)), tag(l),
                   GOLD if l.get("cap") else GREEN if l.get("used") else (DIM if l.get("bait") else FG)) for l in rows]
     return c
 
@@ -2451,7 +2569,7 @@ class App:
             text = self.root.clipboard_get()
         except Exception:
             text = ""
-        if "Rarity:" in text:
+        if "Rarity:" in text or "Item Class:" in text:   # Viscera (3.30) have no Rarity line
             self.price(text)
         elif time.time() < deadline:
             self.root.after(40, self.poll_clipboard, deadline)
