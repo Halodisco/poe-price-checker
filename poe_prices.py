@@ -19,7 +19,7 @@ Each part below is the code of one former file. THIS file is the one to edit: th
 """
 import os, subprocess, sys, types
 
-VERSION = "1.0.7"
+VERSION = "1.0.8"
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 _PARTS = {}
@@ -914,6 +914,9 @@ OUTLIER = 0.6          # bait / mispriced: the cheapest under 60% of the next on
 BAIT_GAP = 5           # ... and at least 5c cheaper than it
 STALE_DAYS = 7         # a listing this old is "unsold": buyers have seen that price and passed (listings are instant buyout)
 STALE_UNDERCUT = 0.10  # when every listing the price would come from is that old: this far under the cheapest of them
+# Off (your rule, 2026-12-10): "ignore pricing based on how much time an item is being sold for ... price needs to be based on
+# stats". How long a listing has been up no longer lowers the price, blocks High confidence or adds a "slow sale" note.
+AGE_PRICING = False
 NINJA_GAP = 3          # uniques: more than this many times away from poe.ninja's price lowers the confidence one step
 MAX_KEYS = 4           # key stats per rare (a player searches 2-4 stats)
 LIFE_FROM_STR = True   # the trade site's "total maximum Life" counts Strength / 2 (checked live 2026-11-08: +55 life +35 str matched 60+)
@@ -1777,7 +1780,7 @@ def _check(text, league, rate, me=""):
     # at the instant ones among the three; the price still goes under the cheapest of ALL of them. (Judging in-person ones as
     # "fresh" made a cheaper listing RAISE the price: Skull Turn went from 2.4 to 2.9 divine when a 2 divine in-person one appeared.)
     inst = [l for l in use[:3] if l.get("instant", True)]
-    slow = bool(inst) and all(unsold_days(l) >= STALE_DAYS for l in inst)
+    slow = AGE_PRICING and bool(inst) and all(unsold_days(l) >= STALE_DAYS for l in inst)
     if slow:
         price = stale_cut(use[0]["chaos"], rate)
         source = "about %d%% under the cheapest like yours (unsold for %d+ days)" % (round(STALE_UNDERCUT * 100), min(unsold_days(l) for l in inst))
@@ -1802,7 +1805,7 @@ def _check(text, league, rate, me=""):
                 l.pop(k, None)
         use, price, typical, capped, ceil = judged["used"], judged["price"], judged["price"], False, None
         inst = [l for l in use if l.get("instant", True)]
-        slow = bool(inst) and all(unsold_days(l) >= STALE_DAYS for l in inst)
+        slow = AGE_PRICING and bool(inst) and all(unsold_days(l) >= STALE_DAYS for l in inst)
         notes = []
         if judged["roof"]:
             r = judged["roof"]
