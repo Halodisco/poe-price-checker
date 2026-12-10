@@ -19,7 +19,7 @@ Each part below is the code of one former file. THIS file is the one to edit: th
 """
 import os, subprocess, sys, types
 
-VERSION = "1.0.9"
+VERSION = "1.0.10"
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 _PARTS = {}
@@ -317,6 +317,9 @@ def parse_item(text):
     it["name"], it["base"] = names[0], names[1]
     # Foulborn uniques: the trade site knows them by the plain name plus its "Foulborn" filter (the full name was refused with
     # HTTP 400: Foulborn The Formless Inferno, Foulborn Hand of Thought and Motion)
+    # states that change what a rare is worth to a crafter (a fractured mod can't be lost; mirrored / split ones can't be changed)
+    for flag, line in (("fractured", "Fractured Item"), ("synthesised", "Synthesised Item"), ("mirrored", "Mirrored"), ("split", "Split")):
+        it[flag] = line in lines
     it["foulborn"] = it["rarity"] == "Unique" and it["name"].startswith("Foulborn ")
     if it["foulborn"]:
         it["name"] = it["name"][len("Foulborn "):]
@@ -968,7 +971,7 @@ VAL = re.compile(r"(%s)(?:\((%s)-(%s)\))?" % (NUM, NUM, NUM))
 
 def parse_mods(text):
     """Every mod line with its kind, tier, affix, values and their roll ranges (advanced copy). Plain copies: no ranges / tiers."""
-    mods, kind, tier, affix, special, adv = [], None, None, None, False, False
+    mods, kind, tier, affix, special, adv, head_frac = [], None, None, None, False, False, False
     group = 0   # one number per mod: a hybrid mod's two lines ("54% physical damage" + "123 accuracy") share it
     for raw in text.splitlines():
         l = raw.strip()
@@ -985,9 +988,12 @@ def parse_mods(text):
             t = re.search(r"\(Tier: (\d+)\)", l)
             tier = int(t.group(1)) if t else None
             affix = "prefix" if "Prefix" in l else "suffix" if "Suffix" in l else None
+            head_frac = "Fractured" in l   # advanced copy: "{ Fractured Prefix Modifier ... }"
             continue
         tag = re.search(r" \((implicit|crafted|fractured|enchant)\)$", l)
         k = kind
+        # the fractured mod: what a crafter buys the base for (plain copy: "(fractured)" after the line)
+        frac = (bool(tag) and tag.group(1) == "fractured") or (adv and head_frac and k == "explicit")
         if tag:
             k, l = ("explicit" if tag.group(1) == "fractured" else tag.group(1)), l[:tag.start()]
         elif not adv:
@@ -1009,7 +1015,7 @@ def parse_mods(text):
         if not adv:
             group += 1  # plain copy: no mod headers, so every line counts as its own mod
         mods.append({"key": VAL.sub("#", l).strip(), "kind": k, "vals": vals, "ranges": rngs, "tier": tier if k != "implicit" else None,
-                     "group": group, "line": text_line,
+                     "group": group, "line": text_line, "fractured": frac,
                      "affix": affix, "special": special and k == "implicit", "value": sum(vals) / len(vals) if vals else None,
                      "quality": round(sum(q) / len(q), 2) if q else None})
     return mods
@@ -1248,9 +1254,31 @@ def key_stats(it, mods, role):
         (keys if wt >= 3 else ignored).append({"label": label, "ids": ids, "value": v, "quality": None, "range": None, "weight": wt, "kind": "total",
                                                "name": name})
     required = cluster_enchants(it, mods, ignored)
+    synth_group = None
+    if it["rarity"] == "Rare" and it.get("synthesised"):
+        # only the ONE best synthesised implicit is boosted: a weak second one (+5 strength) must not push life or res out
+        imp = [m for m in mods if m["kind"] == "implicit" and m["key"] not in in_total]
+        if imp:
+            avg = lambda m: sum(m["vals"]) / len(m["vals"]) if m["vals"] else None
+            synth_group = max(imp, key=lambda m: mod_weight(it, m["key"], avg(m)))["group"]
     for m in mods:
-        if m["key"] in in_total or m["kind"] == "enchant":
-            continue  # already counted in a total
+        frac = it["rarity"] == "Rare" and m.get("fractured")
+        if frac and mod_weight(it, m["key"], m["value"]) * tier_factor(m.get("tier")) < 3:
+            # a JUNK fractured mod (Miracle Scratch: tier 12 +33 mana) adds nothing for a crafter: the item is just a rare, priced
+            # with plain ones too (requiring the same junk fractured would find next to nothing)
+            frac, it["frac_junk"] = False, True
+        if (m["key"] in in_total and not frac) or m["kind"] == "enchant":
+            continue  # already counted in a total (a fractured mod is ALSO searched on its own, as fractured)
+        if frac:
+            # a fractured item is bought for its fractured mod (it can't be lost when crafting): only items with the SAME mod
+            # fractured compare (Miracle Scratch: priced from fractured wands with other fractured mods). Always a key, never dropped.
+            ids, mask, sign = stat_ids(it, m["key"], "fractured")
+            if ids:
+                vals = [x for x, real in zip(m["vals"], mask) if real] if mask and len(mask) == len(m["vals"]) else m["vals"]
+                keys.append({"label": fill(m["key"], m["vals"]) + " (fractured)", "ids": ids, "value": sum(vals) / len(vals) if vals and sign > 0 else None,
+                             "quality": m["quality"], "range": next((r for r in m["ranges"] if r), None), "weight": 10, "kind": "mod",
+                             "special": False, "fractured": True})
+                continue
         if it["rarity"] == "Rare" and m["kind"] in ("explicit", "crafted") and (
                 (it["class"] in WEAPON_CLASSES and IN_DPS.search(m["key"].lower())) or (it["class"] in ARMOUR and base.LOCAL_DEF.match(m["key"].lower()))):
             continue  # already counted in the weapon's DPS / the item's armour, evasion, energy shield
@@ -1285,7 +1313,11 @@ def key_stats(it, mods, role):
             # a rolled mod that grants / triggers a skill or curses on hit (Shaper, Elder... items) is what the item is bought for:
             # never dropped before resistances (Skull Turn: Assassin's Mark on hit was left out, 5c next to rings listed for 3 divine)
             wt = max(wt, 9)
-        if it["rarity"] == "Rare" and m["kind"] == "implicit" and not m["special"]:
+        if it["rarity"] == "Rare" and m["kind"] == "implicit" and it.get("synthesised") and m["group"] == synth_group:
+            # a synthesised item's implicits are rolled (synthesis), not the base's: they are what it is bought for, and only other
+            # synthesised items have them (Sol Palm: Frenzy Charge on Kill was left out, so it got no price among synthesised gloves)
+            wt = max(wt, 8)
+        elif it["rarity"] == "Rare" and m["kind"] == "implicit" and not m["special"] and not it.get("synthesised"):
             wt *= 0.5  # a base's own implicit comes with the base (Carrion Needle's 45% crit): it rarely makes one item worth more
         rng = next((r for r in m["ranges"] if r), None)
         if it["class"] in WEAPON_CLASSES and m["key"].lower() == "adds # to # chaos damage":
@@ -1426,7 +1458,7 @@ def drop_least(keys, n):
     """The key stats without the n least important ones - a weapon's DPS and an armour piece's defences are never dropped."""
     out = list(keys)
     for _ in range(n):
-        drop = [j for j in range(len(out)) if out[j]["kind"] not in ("weapon", "defence", "enchant")]
+        drop = [j for j in range(len(out)) if out[j]["kind"] not in ("weapon", "defence", "enchant") and not out[j].get("fractured")]
         # keep at least 2 key stats - and on a cluster jewel at least one stat besides its enchants (which only say what kind it is)
         if not drop or len(out) <= 2 or (len(drop) <= 1 and any(e["kind"] == "enchant" for e in out)):
             break
@@ -1439,9 +1471,9 @@ def drop_least(keys, n):
 def build(it, keys, mode, widen=1.0, need=None):
     """Trade query. mode 'like': every key stat inside its window. mode 'ceiling': every key stat at least mine, no maximum.
     need=N: of the mod / total stats, any N inside their window are enough (weapon DPS, defences, enchants still required)."""
-    # "available" = instant buyout AND in person (seller online now); was "securable" = instant buyout only, which missed
-    # listings a buyer also sees (155 vs 139 for one search, 2026-11-12). A listing says which it is: instant ones carry a "fee".
-    q = {"status": {"option": "available"}, "stats": [{"type": "and", "filters": []}],
+    # "securable" = instant buyout only (merchant tabs: a price anyone can buy at, no whisper), as Awakened PoE Trade does by default
+    # (your rule, 2026-12-10). Was "available" (also in-person listings of sellers online), whose low prices were more often fake.
+    q = {"status": {"option": "securable"}, "stats": [{"type": "and", "filters": []}],
          "filters": {"misc_filters": {"filters": {"corrupted": {"option": "true" if it["corrupted"] else "false"}}},
                      "trade_filters": {"filters": {"price": {"option": "chaos_divine"}}}}}
     if it["rarity"] == "Unique":
@@ -1449,6 +1481,13 @@ def build(it, keys, mode, widen=1.0, need=None):
         # a Foulborn copy has different mods from the normal one: compare each only with its own kind
         q["filters"]["misc_filters"]["filters"]["mutated"] = {"option": "true" if it.get("foulborn") else "false"}
     else:
+        # compared only with items in the same state, as Awakened PoE Trade does: fractured / synthesised items sell for more to
+        # crafters, so with them in the results a plain rare looked worth more than it is
+        mf = q["filters"]["misc_filters"]["filters"]
+        for flag, fid in (("fractured", "fractured_item"), ("synthesised", "synthesised_item"), ("mirrored", "mirrored"), ("split", "split")):
+            if flag == "fractured" and it.get("frac_junk"):
+                continue   # a junk fractured mod: fractured or not doesn't change the price, compare with both
+            mf[fid] = {"option": "true" if it.get(flag) else "false"}
         cat = "jewel.cluster" if it["base"].endswith("Cluster Jewel") else base.CATEGORY.get(it["class"])
         if cat:
             q["filters"]["type_filters"] = {"filters": {"category": {"option": cat}}}
@@ -1456,7 +1495,7 @@ def build(it, keys, mode, widen=1.0, need=None):
             q["type"] = it["base"]
     if it["class"] in base.LINK_CLASSES and it.get("links", 0) >= 5:
         q["filters"]["socket_filters"] = {"filters": {"links": {"min": it["links"], "max": it["links"]}}}
-    wf, af = {}, {}
+    wf, af, must = {}, {}, []
     for e in keys:
         lim = ceiling_min(e) if mode == "ceiling" else window(e, widen, it["rarity"] == "Unique")
         if mode != "ceiling" and is_jewel(it) and e["kind"] in ("mod", "total"):
@@ -1477,6 +1516,9 @@ def build(it, keys, mode, widen=1.0, need=None):
             f = [{"id": i, "value": lim} if lim else {"id": i} for i in e["ids"]]
             if e.get("options"):   # a choice stat: the stat id with the number of the choice
                 f = [{"id": i, "value": {"option": o}} for i, o in zip(e["ids"], e["options"])]
+            if e.get("fractured"):
+                must.append(f)   # the fractured mod: required in every search, also the "any N of" ones
+                continue
             if len(f) == 1:
                 q["stats"][0]["filters"].append(f[0])
             else:  # the same mod under several trade ids: an item has one of them
@@ -1486,6 +1528,8 @@ def build(it, keys, mode, widen=1.0, need=None):
         # one "count" group: an item matching any `need` of them is returned (a stat under several ids still counts once,
         # since an item carries only one of those ids)
         q["stats"] = [{"type": "count", "value": {"min": need}, "filters": [f for g in q["stats"] for f in g["filters"]]}]
+    for f in must:
+        q["stats"].append({"type": "and", "filters": f} if len(f) == 1 else {"type": "count", "value": {"min": 1}, "filters": f})
     if wf:
         q["filters"]["weapon_filters"] = {"filters": wf}
     if af:
@@ -1517,7 +1561,8 @@ def listing_item(item):
                 text = m.get("description") or ""
             else:
                 k, text = kind, str(m)
-            lines += [(x.strip(), k) for x in text.split("\n") if x.strip()]
+            # third item: a fractured line, so it is compared with my fractured mod the same way (as its own key)
+            lines += [(x.strip(), k, field == "fracturedMods") for x in text.split("\n") if x.strip()]
     ext = item.get("extended") or {}
     return {"lines": lines, "ext": {k: ext[k] for k in ("pdps", "edps", "ar", "ev", "es") if ext.get(k)}}
 
@@ -1525,10 +1570,11 @@ def listing_item(item):
 def listing_mods(li):
     """A listing's mod lines in the form parse_mods gives for my own item (no tiers / roll ranges: the site's text has none)."""
     out = []
-    for n, (line, kind) in enumerate(li["lines"]):
+    for n, row in enumerate(li["lines"]):
+        line, kind, frac = (tuple(row) + (False,))[:3]   # older cached listings: (line, kind) only
         vals = [float(mm.group(1)) for mm in VAL.finditer(line)]
         out.append({"key": VAL.sub("#", line).strip(), "kind": kind, "vals": vals, "ranges": [None] * len(vals), "tier": None, "group": n,
-                    "line": line, "affix": None, "special": False, "value": sum(vals) / len(vals) if vals else None, "quality": None})
+                    "line": line, "affix": None, "fractured": frac, "special": False, "value": sum(vals) / len(vals) if vals else None, "quality": None})
     return out
 
 
@@ -1599,7 +1645,9 @@ def judge(pool):
     near = sorted(ok, key=lambda l: (l["worse"] + l["better"], l["chaos"]))[:NEAREST]
     used = sorted(near, key=est)[:3]
     price, roof = statistics.median(est(l) for l in used), None
-    better = [l for l in pool if l["ratio"] >= 1]
+    # "better than mine overall" = more in total AND not clearly worse anywhere: one 40% worse and 45% better is a DIFFERENT item,
+    # not a better one, and must not cap my price (review, 2026-12-10: most judged prices ended at 1c that way)
+    better = [l for l in pool if l["ratio"] >= 1 and l["worse"] <= CLOSE]
     if better:
         b = min(better, key=est)
         if est(b) <= price:
@@ -1776,12 +1824,12 @@ def _check(text, league, rate, me=""):
     # on trade carries; the steps above drop the LEAST important stat first, so they kept it and found 0 each time, and the check
     # ended with no price; its resistance was ALSO on only 12 swords). So: items with all but one of the stats, whichever one is
     # missing; if still none, all but two (never fewer than 2 stats)
-    mod_keys = [k for k in keys if k["kind"] in ("mod", "total")]
+    mod_keys = [k for k in keys if k["kind"] in ("mod", "total") and not k.get("fractured")]   # the fractured mod is always required
     partial = {}   # id(query) -> how many of the stats it needed
     # Rares only: their listings are then compared with mine stat by stat (below), which tells which one each is missing
     # With weapon DPS or defences (always required) it may go down to 1 of the others (Spirit Thresher: physical DPS plus bleed
     # damage and resistances, no mace has both - no price at all); without them, never fewer than 2 stats
-    hard = any(k["kind"] in ("weapon", "defence") for k in keys)
+    hard = any(k["kind"] in ("weapon", "defence") or k.get("fractured") for k in keys)
     if (not any(f[1] for f in found) and it["rarity"] == "Rare" and len(mod_keys) >= (2 if hard else 3)
             and not any(k["kind"] == "enchant" for k in keys)):
         for need in range(len(mod_keys) - 1, max(1 if hard else 2, len(mod_keys) - 2) - 1, -1):
@@ -1792,6 +1840,15 @@ def _check(text, league, rate, me=""):
             partial[id(q)] = need
             if listings:
                 break
+    frac_keys = [k for k in keys if k.get("fractured")]
+    if not any(f[1] for f in found) and frac_keys:
+        # still nothing for a fractured item: the same fractured mod (+ weapon DPS / defences) is what a crafter compares, whatever
+        # else is on it (Vengeance Razor: fractured bleed damage + DPS + crit multi had no listing at all, so no price)
+        base_keys = [k for k in keys if k.get("fractured") or k["kind"] in ("weapon", "defence")]
+        q = build(it, base_keys, "like", wide)
+        total, listings, sid = run(q, league, mine, rate, fetch=20, enough=10)
+        trail.append("only the fractured mod%s, wider: %d" % (" + DPS / defences" if len(base_keys) > len(frac_keys) else "", total))
+        found.append((total, listings, sid, wide, base_keys, q))
     best =next((f for f in found if len(f[1]) >= MIN_LIKE), None) or next((f for f in found if len(f[1]) >= 3), None) or max(found, key=lambda f: len(f[1]))
     total, like, sid, widen, used_keys, like_q = best
     left_out = [e["label"] for e in keys if e not in used_keys]
@@ -1820,7 +1877,7 @@ def _check(text, league, rate, me=""):
                 seen_ids.add(l["id"])
                 l["close"], l["step"] = True, si
                 close.append(l)
-    by_close, roof, better_ones = bool(close), None, []
+    by_close = bool(close)
     watch_q, watch_seen = like_q, like[:10]
     if by_close:
         # close matches exist: the price comes from them, wherever in the search steps they turned up
@@ -1840,11 +1897,10 @@ def _check(text, league, rate, me=""):
     # every listing counts, also several from one seller: copies a buyer can take at that price ARE the market (tried counting each
     # seller once, as Awakened PoE Trade groups them for display: three real 8c copies then made the price 15c, above them)
     use = list(like)
-    # bait: much cheaper than the next one in share AND in chaos (2c next to 4c is just a cheap item, not bait: Kraken Scar)
-    # - and only a FRESH one: listings are instant buyout, so a cheap one still there after a week is a real price nobody took
-    # (Morbid Gutter: a 5c sword listed for 251 days was skipped as bait and the price came from the 50c one)
-    if (len(use) >= 3 and use[0]["chaos"] < OUTLIER * use[1]["chaos"] and use[1]["chaos"] - use[0]["chaos"] >= BAIT_GAP
-            and unsold_days(use[0]) < STALE_DAYS):
+    # bait: much cheaper than the next one in share AND in chaos (2c next to 4c is just a cheap item, not bait: Kraken Scar).
+    # Listing age no longer plays a part (your rule: prices from stats only); searches are instant buyout only, so a lowest
+    # listing is a price anyone can buy at - only a big outlier is skipped.
+    if (len(use) >= 3 and use[0]["chaos"] < OUTLIER * use[1]["chaos"] and use[1]["chaos"] - use[0]["chaos"] >= BAIT_GAP):
         use[0]["bait"] = True
         notes.append("skipped a lowest listing of %g (much cheaper than the rest)" % round(use[0]["chaos"]))
         use = use[1:]
@@ -1872,13 +1928,17 @@ def _check(text, league, rate, me=""):
         l["used"] = True
     if by_close:
         source = source.replace("like yours", "close matches")
-    ceil = ceiling[1]["chaos"] if len(ceiling) >= 2 else (ceiling[0]["chaos"] if ceiling and len(use) < 3 else None)
-    if roof is not None:
-        ceil = None   # only better items were found: their prices are a roof, not a price for mine
+    # the ceiling search only checks the key stats: a listing that matches them but lacks my OTHER stats is a worse item and must
+    # not cap my price (review, 2026-12-10: Dragon Charm 50c -> 1c, Wrath Palm ~50c -> 10c, capped by such listings). Only those
+    # no more than CLOSE worse than mine overall cap it (how much better they are doesn't matter). Uniques are not compared stat
+    # by stat (no "worse"): every ceiling listing still counts there.
+    # a rare's listing whose comparison failed (no "worse") is NOT taken as good as mine; uniques are never compared, all count
+    cl = [c for c in ceiling if c.get("worse", 0 if mine_vec is None else 1) <= CLOSE]
+    ceil = cl[1]["chaos"] if len(cl) >= 2 else (cl[0]["chaos"] if cl and len(use) < 3 else None)
     capped = ceil is not None and (price is None or ceil < price)
     if capped:
-        price, source = ceil, "capped: %d about as good or better are listed for %s or less" % (len([c for c in ceiling if c["chaos"] <= ceil]), fmt(ceil, rate))
-        for c in ceiling:
+        price, source = ceil, "capped: %d about as good or better are listed for %s or less" % (len([c for c in cl if c["chaos"] <= ceil]), fmt(ceil, rate))
+        for c in cl:
             if c["chaos"] <= ceil:
                 c.update(cap=True, more_mods=True, why="about as good or better on the key stats")
     if judged:
@@ -1911,7 +1971,11 @@ def _check(text, league, rate, me=""):
     for c in ceiling:
         if c.get("cap") and c["id"] not in shown:
             shown[c["id"]] = c
-    out = {"name": ("Foulborn " if it.get("foulborn") else "") + it["name"], "base": it["base"], "total": total, "listings": sorted(shown.values(), key=lambda l: l["chaos"]),
+    # for the log: every listing looked at, so pricing changes can be replayed on past checks without trade searches (review,
+    # 2026-12-10). Kept as references: the price marks (used / close / cap / bait) are read when the line is written.
+    fetched = [(i, l) for i, f in enumerate(found) for l in f[1]] + [("ceiling", l) for l in ceiling]
+    out = {"_fetched": fetched, "_keys": [e["label"] for e in keys],
+           "name": ("Foulborn " if it.get("foulborn") else "") + it["name"], "base": it["base"], "total": total, "listings": sorted(shown.values(), key=lambda l: l["chaos"]),
            "summary": ", ".join(e["label"] for e in used_keys) + (" (roll quality / totals within range%s)" % (", widened" if widen > 1 else "")),
            "left_out": left_out, "ignored": [e["label"] for e in ignored], "dead": dead, "unmatched": [],
            "link": "%s/trade/search/%s/%s" % (base.BASE, urllib.parse.quote(league), sid), "level": "engine | " + "; ".join(trail),
@@ -1927,9 +1991,11 @@ def _check(text, league, rate, me=""):
         out["summary"] = "%d listed close to yours on every stat that matters (rolls within about 10%%, nothing important extra or missing)" % len(like)
     if price is None:
         out["suggested_chaos"] = None
-        if roof is not None:
-            out["roof_chaos"] = base.tidy(roof, rate)
-            out["notes"] = "everything found has important stats yours doesn't, listed from %s: yours is worth less than that, how much less the listings don't show" % fmt(roof, rate)
+        state = [w for w, f in (("fractured", "fractured"), ("synthesised", "synthesised"), ("mirrored", "mirrored"), ("split", "split")) if it.get(f)]
+        if state:
+            # only items in the same state are compared (a synthesised item with plain ones would be priced by different items)
+            out["notes"] = "no %s %s like yours is listed for instant buyout: price it by hand, or list it high and lower it slowly" % (
+                " ".join(state), it["class"].lower())
         return base.add_ninja(out, it, league, rate)
     n = len(use)
     out["suggested_chaos"] = out["fair_chaos"] = base.tidy(price, rate, down=bool((ceil is not None and price == ceil) or (judged and judged["roof"])))
@@ -1957,7 +2023,7 @@ def _check(text, league, rate, me=""):
             reasons.append("no close match with every key stat: priced from items WITHOUT %s, so yours is probably worth more" % ", ".join(left_out))
     if capped and typical is not None and typical > DISAGREE * price and typical - price >= BAIT_GAP:
         reasons.append("%s listed at %s, but %d about as good or better are listed for %s or less" % (
-            "the one close match is" if n == 1 else "items like yours are", fmt(typical, rate), len([c for c in ceiling if c["chaos"] <= ceil]), fmt(ceil, rate)))
+            "the one close match is" if n == 1 else "items like yours are", fmt(typical, rate), len([c for c in cl if c["chaos"] <= ceil]), fmt(ceil, rate)))
     if judged:
         out.pop("range_chaos", None)
         out["judged"] = True
@@ -2252,7 +2318,8 @@ def check(text, league, *args, **kwargs):
         raise
     _log({"kind": "price", "name": out.get("name"), "base": out.get("base"), "price": out.get("suggested_chaos"), "confidence": out.get("confidence"),
           "summary": out.get("summary"), "level": out.get("level"), "notes": out.get("notes"), "low_conf": out.get("low_conf"),
-          "seconds": round(time.time() - t0, 1), "item": text[:4000]})
+          "seconds": round(time.time() - t0, 1), "item": text[:4000],
+          "keys": out.pop("_keys", None), "fetched": _compact(out.pop("_fetched", None))})
     w = out.pop("_watch", None)
     if w and out.get("suggested_chaos") is not None:
         _watch_add({"time": _now(), "league": league, "name": out["name"], "price": out["suggested_chaos"], "query": w["query"], "seen": w["seen"]})
@@ -2276,6 +2343,28 @@ def advise(out, league, *args, **kwargs):
 
 def _now():
     return datetime.now().isoformat(timespec="seconds")
+
+
+def _compact(fetched):
+    """The listings a check looked at, small: step (search number, or "ceiling"), price in chaos, how much worse / better than
+    mine, age in days, and the marks pricing gave it. No seller names. About 2 KB per check."""
+    if not fetched:
+        return None
+    rows, seen = [], set()
+    for step, l in fetched:
+        if (step, l.get("id")) in seen:
+            continue
+        seen.add((step, l.get("id")))
+        # "i": a short piece of the listing id (an opaque hash, no seller name), so a replay counts a listing found in several
+        # searches once
+        r = {"i": str(l.get("id", ""))[:10], "s": step, "c": round(l["chaos"], 2), "a": l.get("age_days")}
+        if "worse" in l:
+            r["w"], r["b"] = round(l["worse"], 2), round(l["better"], 2)
+        f = "".join(c for k, c in (("used", "u"), ("close", "m"), ("cap", "x"), ("bait", "t")) if l.get(k))   # u used, m close match, x capped it, t bait
+        if f:
+            r["f"] = f
+        rows.append(r)
+    return rows
 
 
 def _log(ev):
@@ -2502,9 +2591,8 @@ def build_content(out, rate):
         c["not_searched"] = "Not searched: " + ", ".join(skip)
     if out.get("suggested_chaos") is None:
         c["main"], c["main_color"], c["label"] = "No close matches", WARN, "price this one manually"
-        if out.get("roof_chaos"):
-            c["main"], c["label"] = "under %s" % fmt_price(out["roof_chaos"], rate), "only better items are listed: price yours below them"
-            c["notes"] = out.get("notes", "")
+        if out.get("notes"):
+            c["notes"] = out["notes"]
         c["searches"] = [(label.replace("+-", "±"), n) for label, n in out.get("searches", [])]
         if c.get("summary"):
             c["summary"] = c["summary"].replace("Matched:", "Searched:", 1)
