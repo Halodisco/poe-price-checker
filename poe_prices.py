@@ -19,7 +19,7 @@ Each part below is the code of one former file. THIS file is the one to edit: th
 """
 import os, subprocess, sys, types
 
-VERSION = "1.0.3"
+VERSION = "1.0.4"
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 _PARTS = {}
@@ -1908,6 +1908,78 @@ def any_to_chaos(price, rate, league):
     return price["amount"] * each if each else None
 
 
+_vstats = {}
+NUM = r"\d+(?:\.\d+)?"
+
+
+def viscera_stats():
+    """(stat text, type) -> (id, mask): every implicit / explicit stat, two-line ones too (load_stats skips those: Greater Golemic Stone),
+    plus a version with every number as '#' whose mask marks which numbers are real values ("for 4 seconds" is fixed text)."""
+    if not _vstats:
+        for g in base.call("GET", "/api/trade/data/stats")["result"]:
+            for e in g["entries"]:
+                if e["type"] not in ("implicit", "explicit") or "|" in e["id"]:
+                    continue
+                t = " ".join(e["text"].split()).lower()
+                toks = re.findall("#|" + NUM, t)
+                _vstats.setdefault((t, e["type"]), (e["id"], [x == "#" for x in toks]))
+                if any(x != "#" for x in toks):
+                    _vstats.setdefault((re.sub(NUM, "#", t), e["type"]), (e["id"], [x == "#" for x in toks]))
+    return _vstats
+
+
+def viscera_mod_groups(text):
+    """The item's mods as lists of lines: a whole { ... } block in an advanced copy (a mod can span two lines), each '(implicit)' line
+    in a plain copy (joined with the next ones when no single line is a stat)."""
+    groups, cur, adv = [], None, "{ " in text
+    for raw in text.splitlines():
+        l = raw.strip()
+        if adv:
+            if l.startswith("{") or l.startswith("--"):
+                if cur:
+                    groups.append(cur)
+                cur = [] if l.startswith("{") else None
+            elif cur is not None and l and not l.startswith("("):
+                cur.append(l)
+        else:
+            m = re.match(r"^(.*) \((implicit|fractured|crafted)\)$", l)
+            if m:
+                groups.append([m.group(1)])
+    if cur:
+        groups.append(cur)
+    if not adv:   # plain copy: a two-line mod comes as two '(implicit)' lines
+        out, i = [], 0
+        while i < len(groups):
+            for n in (1, 2, 3):
+                if viscera_match(sum(groups[i:i + n], [])) or i + n >= len(groups):
+                    out.append(sum(groups[i:i + n], []))
+                    i += n
+                    break
+        groups = out
+    return groups
+
+
+def viscera_match(lines):
+    """One mod's lines -> (stat id, its rolled values, mask over all numbers in the text) or None."""
+    s = viscera_stats()
+    t = re.sub(r"\s+— Unscalable Value$", "", " ".join(lines)).strip()
+    rolled = [float(m.group(1)) for m in re.finditer(r"(%s)\(-?%s--?%s\)" % (NUM, NUM, NUM), t)]
+    if rolled:   # advanced copy: "17(15-20)%" is a roll, a bare "4" is fixed text
+        tmpl = re.sub(r"%s\(-?%s--?%s\)" % (NUM, NUM, NUM), "#", t).lower()
+        for ty in ("implicit", "explicit"):
+            hit = s.get((tmpl, ty))
+            if hit:
+                return hit[0], rolled, hit[1]
+    plain = re.sub(r"\(-?%s--?%s\)" % (NUM, NUM), "", t)
+    nums = [float(x) for x in re.findall(NUM, plain)]
+    for ty in ("implicit", "explicit"):
+        hit = s.get((re.sub(NUM, "#", plain).lower(), ty))
+        if hit:
+            mask = hit[1] if len(hit[1]) == len(nums) else [True] * len(nums)
+            return hit[0], [x for x, keep in zip(nums, mask) if keep], mask
+    return None
+
+
 def viscera_check(text, league, rate, me=""):
     lines = [l.strip() for l in text.splitlines() if l.strip()]
     i = next(n for n, l in enumerate(lines) if l.startswith("Item Class:"))
@@ -1916,24 +1988,19 @@ def viscera_check(text, league, rate, me=""):
     slot = after[1] if len(after) > 1 and after[0].startswith("--") and not after[1].startswith("--") else ""
     ilvl = next((l.split(":", 1)[1].strip() for l in lines if l.startswith("Item Level:")), "?")
     btype = next((t for t in viscera_types() if name == t or name.endswith(" " + t)), name)
-    load_stats()
-    it = {"class": "Viscera", "rarity": "Normal"}
     rolls, stats, unmatched = [], [], []
-    for m in parse_mods(text):
-        if m["kind"] not in ("implicit", "explicit"):
+    for group in viscera_mod_groups(text):
+        found = viscera_match(group)
+        if not found:
+            unmatched.append(" ".join(group))
             continue
-        kind = "implicit" if m["kind"] == "implicit" else "explicit"
-        ids, mask, sign = stat_ids(it, m["key"], kind)
-        if not ids:
-            if m["value"] is not None:
-                unmatched.append(m["line"])
+        sid, vals, mask = found
+        if not vals:   # a fixed mod (Greater Captain's Leg: "Ignore all Movement Penalties from Armour"): it must be there
+            stats.append({"id": sid})
             continue
-        if m["value"] is None:   # a fixed mod with no number (Greater Captain's Leg: "Ignore all Movement Penalties from Armour"): must be there
-            stats.append({"id": ids[0]})
-            continue
-        v = m["value"] * sign
-        stats.append({"id": ids[0], "value": {"min": v, "max": v + VISCERA_STEP}})
-        rolls.append((m["key"], v))
+        v = sum(vals) / len(vals)
+        stats.append({"id": sid, "value": {"min": v, "max": v + VISCERA_STEP}})
+        rolls.append((mask, v))
     q = {"status": {"option": "securable"}, "type": btype, "stats": [{"type": "and", "filters": stats}],
          "filters": {"type_filters": {"filters": {"category": {"option": "viscera"}}}}}
     res = base.call("POST", "/api/trade/search/" + urllib.parse.quote(league), {"query": q, "sort": {"price": "asc"}})
@@ -1951,6 +2018,10 @@ def viscera_check(text, league, rate, me=""):
             first = next(iter((item.get("implicitMods") or []) + (item.get("explicitMods") or [])), None)
             desc = first.get("description", "") if isinstance(first, dict) else str(first or "")
             nums = [float(x) for x in re.findall(r"\d+(?:\.\d+)?", desc)]
+            if not rolls:   # only fixed mods: no roll to compare ("in the past 2 seconds" is not one)
+                nums = []
+            elif len(rolls[0][0]) == len(nums):   # only the rolled numbers ("17% ... for 4 seconds": the 17)
+                nums = [x for x, keep in zip(nums, rolls[0][0]) if keep]
             cur = lst["price"]["currency"]
             shown = None if cur in ("chaos", "divine") else "%g %s (%.2gc)" % (lst["price"]["amount"], cur, c)
             listings.append({"text": "%g %s" % (lst["price"]["amount"], cur), "chaos": c, "shown": shown,
@@ -1974,14 +2045,23 @@ def viscera_check(text, league, rate, me=""):
         out["suggested_chaos"] = None
         return out
     top3 = [l["chaos"] for l in pick[:3]]
-    out["suggested_chaos"] = round(sorted(top3)[len(top3) // 2], 1)
+    out["suggested_chaos"] = round(sorted(top3)[len(top3) // 2], 2)
+    # a BETTER roll listed for less caps mine (Calcified Leg 47%: 1c, while 48% sold for 0.11c)
+    better = [l for l in listings if my is not None and l["roll"] is not None and l["roll"] > my + 0.5]
+    capped = bool(better) and better[0]["chaos"] < out["suggested_chaos"]
+    if capped:
+        out["suggested_chaos"] = round(better[0]["chaos"], 2)
+        for l in listings:
+            l.pop("used", None)
+        better[0]["used"] = True
     by_roll = {}
     for l in listings:
         if l["roll"] is not None:
             by_roll.setdefault(l["roll"], []).append(l["chaos"])
     out["notes"] = "cheapest per roll: " + ", ".join("%g%%: %s (%d)" % (r, fmt(min(cs), rate) if min(cs) >= 1 else "%.2gc" % min(cs), len(cs))
                                                     for r, cs in sorted(by_roll.items())) if by_roll else ""
-    out["source"] = "same roll as yours" if pick is same else "rolls up to +%d above yours (fewer than 2 at yours)" % VISCERA_STEP
+    out["source"] = ("a better roll is listed for this" if capped else "same roll as yours" if pick is same
+                     else "rolls up to +%d above yours (fewer than 2 at yours)" % VISCERA_STEP)
     out["confidence"] = "High" if len(same) >= 5 else "Medium" if len(same) >= 2 else "Low"
     out["low_conf"] = "" if len(same) >= 2 else "fewer than 2 listed with exactly your roll"
     return out
