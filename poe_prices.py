@@ -19,7 +19,7 @@ Each part below is the code of one former file. THIS file is the one to edit: th
 """
 import os, subprocess, sys, types
 
-VERSION = "1.0.6"
+VERSION = "1.0.7"
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 _PARTS = {}
@@ -1651,13 +1651,46 @@ def _check(text, league, rate, me=""):
         # last step: random corruption / altar implicits left out, as in the old checker (Saffell's Frame: only 1 copy had them)
         steps.append((wide, plain))
     found, trail = [], []
-    for widen, ks in steps:
+    # speed: when the tight search finds nothing, the wider one with the SAME stats finds nothing again 7 times in 10 (log,
+    # 2026-12-10). Every item it could find also has the stats of the next step (one stat fewer, same width), so that step runs
+    # first: if it found 10 or fewer, all of them were fetched and get compared with mine stat by stat below - the skipped search
+    # could add nothing. Rares only, as the price of a rare comes from that comparison of everything fetched, not from one step.
+    try:
+        can_skip = it["rarity"] == "Rare" and bool(stat_vector(it, mods, role))
+    except Exception:
+        can_skip = False
+    todo, i = list(steps), 0
+    while i < len(todo):
+        widen, ks = todo[i]
         q = build(it, ks, "like", widen)
         total, listings, sid = run(q, league, mine, rate, fetch=20, enough=10)
         trail.append("%d key stats%s: %d" % (len(ks), ", wider" if widen > 1 else "", total))
         found.append((total, listings, sid, widen, ks, q))
         if len(listings) >= MIN_LIKE:
             break
+        if (can_skip and i == 0 and total == 0 and len(todo) >= 3 and todo[1] == (2.0, keys) and todo[2][0] == todo[1][0]
+                and all(k in keys for k in todo[2][1])):
+            widen2, ks2 = todo[2]
+            q2 = build(it, ks2, "like", widen2)
+            total2, listings2, sid2 = run(q2, league, mine, rate, fetch=20, enough=10)
+            if total2 <= 10:
+                trail.append("%d key stats, wider: skipped (all in the next)" % len(keys))
+                trail.append("%d key stats%s: %d" % (len(ks2), ", wider" if widen2 > 1 else "", total2))
+                found.append((total2, listings2, sid2, widen2, ks2, q2))
+                if len(listings2) >= MIN_LIKE:
+                    break
+                todo, i = todo[:1] + todo[3:], 1   # carry on after the step just run
+                continue
+            # more than 10: the skipped search's items may not all be among those fetched - run it after all, then this one counts
+            todo[2] = ("done", (total2, listings2, sid2, widen2, ks2, q2))
+        i += 1
+        if i < len(todo) and todo[i][0] == "done":
+            t2, l2, s2, w2, k2, qq = todo[i][1]
+            trail.append("%d key stats%s: %d" % (len(k2), ", wider" if w2 > 1 else "", t2))
+            found.append(todo[i][1])
+            if len(l2) >= MIN_LIKE:
+                break
+            i += 1
     # every step found NOTHING: usually one rare stat no listed item has (Death Bane: a max-roll poison-damage suffix that no sword
     # on trade carries; the steps above drop the LEAST important stat first, so they kept it and found 0 each time, and the check
     # ended with no price; its resistance was ALSO on only 12 swords). So: items with all but one of the stats, whichever one is
