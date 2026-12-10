@@ -19,7 +19,7 @@ Each part below is the code of one former file. THIS file is the one to edit: th
 """
 import os, subprocess, sys, types
 
-VERSION = "1.0.1"
+VERSION = "1.0.2"
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 _PARTS = {}
@@ -1868,7 +1868,8 @@ def exchange_price(text, league, rate):
 # ------------------------------------------------------------------------------------------------------------- Viscera (3.30)
 # Wickerman body parts ("Item Class: Viscera"): no rarity, a slot line (Torso / Head / Arm / Leg) and fixed implicit mods. The trade site
 # lists them by base type ("Elemental Essence"); the tier word in the name ("Lesser ...") is not a type there, so listings are kept only
-# when their name is exactly mine. Each roll is searched as mine -1 / +1 (your request, 2026-12-09) and the listings are shown per roll.
+# when their name is exactly mine. Each roll is searched from mine up to mine +1 (your request, 2026-12-10; was -1 / +1 on 2026-12-09)
+# and the listings are shown per roll.
 VISCERA_STEP = 1
 _viscera_types, _cur_rates = [], {}
 
@@ -1927,7 +1928,7 @@ def viscera_check(text, league, rate, me=""):
             unmatched.append(m["line"])
             continue
         v = m["value"] * sign
-        stats.append({"id": ids[0], "value": {"min": v - VISCERA_STEP, "max": v + VISCERA_STEP}})
+        stats.append({"id": ids[0], "value": {"min": v, "max": v + VISCERA_STEP}})
         rolls.append((m["key"], v))
     q = {"status": {"option": "securable"}, "type": btype, "stats": [{"type": "and", "filters": stats}],
          "filters": {"type_filters": {"filters": {"category": {"option": "viscera"}}}}}
@@ -1961,7 +1962,7 @@ def viscera_check(text, league, rate, me=""):
         d = None if my is None or l["roll"] is None else l["roll"] - my
         l["note"] = "%g%% roll (%s)" % (l["roll"], "same as yours" if d is not None and abs(d) < 0.5 else "%+g" % d) if l["roll"] is not None else ""
     out = {"name": name, "base": "%s Viscera, item level %s" % (slot or "?", ilvl), "listings": listings, "total": res.get("total", 0),
-           "summary": "%s, roll %s" % (name, ", ".join("%g-%g" % (v - VISCERA_STEP, v + VISCERA_STEP) for _, v in rolls) or "any"),
+           "summary": "%s, roll %s" % (name, ", ".join("%g-%g" % (v, v + VISCERA_STEP) for _, v in rolls) or "any"),
            "level": "viscera", "ignored": [], "unmatched": unmatched, "dead": [], "left_out": [], "_text": text,
            "link": "https://www.pathofexile.com/trade/search/%s/%s" % (urllib.parse.quote(league), res.get("id", ""))}
     if not pick:
@@ -1975,7 +1976,7 @@ def viscera_check(text, league, rate, me=""):
             by_roll.setdefault(l["roll"], []).append(l["chaos"])
     out["notes"] = "cheapest per roll: " + ", ".join("%g%%: %s (%d)" % (r, fmt(min(cs), rate) if min(cs) >= 1 else "%.2gc" % min(cs), len(cs))
                                                     for r, cs in sorted(by_roll.items()))
-    out["source"] = "same roll as yours" if pick is same else "rolls within ±%d (none at yours)" % VISCERA_STEP
+    out["source"] = "same roll as yours" if pick is same else "rolls up to +%d above yours (fewer than 2 at yours)" % VISCERA_STEP
     out["confidence"] = "High" if len(same) >= 5 else "Medium" if len(same) >= 2 else "Low"
     out["low_conf"] = "" if len(same) >= 2 else "fewer than 2 listed with exactly your roll"
     return out
