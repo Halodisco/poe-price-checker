@@ -19,7 +19,7 @@ Each part below is the code of one former file. THIS file is the one to edit: th
 """
 import os, subprocess, sys, types
 
-VERSION = "1.0.2"
+VERSION = "1.0.3"
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 _PARTS = {}
@@ -1920,12 +1920,16 @@ def viscera_check(text, league, rate, me=""):
     it = {"class": "Viscera", "rarity": "Normal"}
     rolls, stats, unmatched = [], [], []
     for m in parse_mods(text):
-        if m["kind"] not in ("implicit", "explicit") or m["value"] is None:
+        if m["kind"] not in ("implicit", "explicit"):
             continue
         kind = "implicit" if m["kind"] == "implicit" else "explicit"
         ids, mask, sign = stat_ids(it, m["key"], kind)
         if not ids:
-            unmatched.append(m["line"])
+            if m["value"] is not None:
+                unmatched.append(m["line"])
+            continue
+        if m["value"] is None:   # a fixed mod with no number (Greater Captain's Leg: "Ignore all Movement Penalties from Armour"): must be there
+            stats.append({"id": ids[0]})
             continue
         v = m["value"] * sign
         stats.append({"id": ids[0], "value": {"min": v, "max": v + VISCERA_STEP}})
@@ -1954,7 +1958,8 @@ def viscera_check(text, league, rate, me=""):
                              "age_days": (now - datetime.fromisoformat(lst["indexed"].replace("Z", "+00:00"))).days})
     listings.sort(key=lambda l: l["chaos"])
     my = rolls[0][1] if rolls else None
-    same = [l for l in listings if my is not None and l["roll"] is not None and abs(l["roll"] - my) < 0.5]
+    # no numbered mod (only fixed ones): every listing of the same name is the same item
+    same = listings if my is None else [l for l in listings if l["roll"] is not None and abs(l["roll"] - my) < 0.5]
     pick = same if len(same) >= 2 else listings
     for l in pick[:3]:
         l["used"] = True
@@ -1962,7 +1967,7 @@ def viscera_check(text, league, rate, me=""):
         d = None if my is None or l["roll"] is None else l["roll"] - my
         l["note"] = "%g%% roll (%s)" % (l["roll"], "same as yours" if d is not None and abs(d) < 0.5 else "%+g" % d) if l["roll"] is not None else ""
     out = {"name": name, "base": "%s Viscera, item level %s" % (slot or "?", ilvl), "listings": listings, "total": res.get("total", 0),
-           "summary": "%s, roll %s" % (name, ", ".join("%g-%g" % (v, v + VISCERA_STEP) for _, v in rolls) or "any"),
+           "summary": "%s, roll %s" % (name, ", ".join("%g-%g" % (v, v + VISCERA_STEP) for _, v in rolls) or "fixed, same mods"),
            "level": "viscera", "ignored": [], "unmatched": unmatched, "dead": [], "left_out": [], "_text": text,
            "link": "https://www.pathofexile.com/trade/search/%s/%s" % (urllib.parse.quote(league), res.get("id", ""))}
     if not pick:
@@ -1975,7 +1980,7 @@ def viscera_check(text, league, rate, me=""):
         if l["roll"] is not None:
             by_roll.setdefault(l["roll"], []).append(l["chaos"])
     out["notes"] = "cheapest per roll: " + ", ".join("%g%%: %s (%d)" % (r, fmt(min(cs), rate) if min(cs) >= 1 else "%.2gc" % min(cs), len(cs))
-                                                    for r, cs in sorted(by_roll.items()))
+                                                    for r, cs in sorted(by_roll.items())) if by_roll else ""
     out["source"] = "same roll as yours" if pick is same else "rolls up to +%d above yours (fewer than 2 at yours)" % VISCERA_STEP
     out["confidence"] = "High" if len(same) >= 5 else "Medium" if len(same) >= 2 else "Low"
     out["low_conf"] = "" if len(same) >= 2 else "fewer than 2 listed with exactly your roll"
