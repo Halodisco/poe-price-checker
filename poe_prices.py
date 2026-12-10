@@ -19,7 +19,7 @@ Each part below is the code of one former file. THIS file is the one to edit: th
 """
 import os, subprocess, sys, types
 
-VERSION = "1.0.8"
+VERSION = "1.0.9"
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 _PARTS = {}
@@ -35,7 +35,7 @@ the engine below does all pricing). Python 3.8+, no extra packages.
 
 Optional: set POESESSID env var if the trade site returns HTTP 403.
 """
-import http.client, json, math, os, re, statistics, sys, threading, time, urllib.error, urllib.parse, urllib.request
+import gzip, http.client, json, math, os, re, statistics, sys, threading, time, urllib.error, urllib.parse, urllib.request
 from datetime import datetime, timezone
 
 BASE = "https://www.pathofexile.com"
@@ -262,6 +262,12 @@ def load_stats():
         imp = (_stats.get((t, "implicit")) or {}).get("global", "")
         if ty == "explicit" and "indexable_support" in d.get("global", "") and imp.startswith("implicit.stat_"):
             d["global"] = "explicit." + imp.split(".", 1)[1]
+        # the Elder / Shaper ones on rares ("of the Elder": Socketed Gems are Supported by Level 16 Chance to Poison) are stored
+        # as "explicit.effect_..." under the text "... Chance to Poison Support" (Skull Paw: 0 found, so no price at all)
+        elif ty == "explicit" and "indexable_support" in d.get("global", ""):
+            eff = (_stats.get((t + " support", "explicit")) or {}).get("global", "")
+            if eff.startswith("explicit.effect_"):
+                d["global"] = eff
     # wording that differs between the item and the trade site (fixed lines on uniques): item text -> trade text, value sign
     for item_text, site_text, sign in (("reflects # physical damage to attackers on block", "reflects # to # physical damage to attackers on block", 1),
                                        ("-#% to amount of suppressed spell damage prevented", "prevent +#% of suppressed spell damage", -1)):
@@ -444,9 +450,14 @@ def ninja_lines(league, typ):
     if hit and time.time() - hit[0] < 1800:
         return hit[1]
     try:
-        req = urllib.request.Request(NINJA_URL % (urllib.parse.quote(league), typ), headers={"User-Agent": UA, "Accept": "application/json"})
+        # compressed: the base-type list is 8 MB plain (the connection dropped it halfway, 2026-12-10) and under 1 MB gzipped
+        req = urllib.request.Request(NINJA_URL % (urllib.parse.quote(league), typ),
+                                     headers={"User-Agent": UA, "Accept": "application/json", "Accept-Encoding": "gzip"})
         with urllib.request.urlopen(req, timeout=15) as r:
-            lines = json.load(r).get("lines", [])
+            raw = r.read()
+            if r.headers.get("Content-Encoding") == "gzip":
+                raw = gzip.decompress(raw)
+            lines = json.loads(raw).get("lines", [])
     except Exception:
         lines = hit[1] if hit else []   # poe.ninja down: keep the last list (or none); never breaks a check
     _ninja[(league, typ)] = (time.time(), lines)
@@ -465,6 +476,32 @@ def ninja_unique(it, league):
         if found:
             plain = [l for l in found if not l.get("variant")] or found   # the normal version before special variants
             return dict(max(plain, key=lambda l: l.get("listingCount") or 0), _type=typ)
+    return None
+
+
+INFLUENCES = ("Shaper", "Elder", "Crusader", "Redeemer", "Hunter", "Warlord")
+
+
+def base_value(text, it, league):
+    """What the bare base of this rare sells for on poe.ninja (white item, same item level 82-86 and influence), or None.
+    A rare with weak mods can be scoured back to that base for about 1c, so it is worth at least this (the gloves in Awakened PoE
+    Trade, 2026-12-10: "Base item -> 6c" while the mods were worth nothing). Not for corrupted, fractured, synthesised or
+    mirrored items: those can't be turned back into a plain base. -> {"chaos", "ilvl", "variant", "count"} or None"""
+    if it.get("rarity") != "Rare" or it.get("corrupted"):
+        return None
+    if re.search(r"^(Fractured Item|Synthesised Item|Mirrored)$", text, re.M):
+        return None
+    m = re.search(r"^Item Level:\s*(\d+)", text, re.M)
+    if not m or int(m.group(1)) < 82:
+        return None   # poe.ninja lists bases from item level 82
+    ilvl = min(int(m.group(1)), 86)
+    inf = {i for i in INFLUENCES if re.search(r"^%s Item$" % i, text, re.M)}
+    for l in ninja_lines(league, "BaseType"):
+        if (l.get("name") == it["base"] and l.get("levelRequired") == ilvl
+                and set(filter(None, (l.get("variant") or "").split("/"))) == inf):
+            if (l.get("count") or 0) < NINJA_MIN_COUNT:
+                return None   # too few data points to trust (one 7419c Warlord Hydrascale Gauntlets...)
+            return {"chaos": l.get("chaosValue") or 0, "ilvl": ilvl, "variant": "/".join(sorted(inf)), "count": l.get("count")}
     return None
 
 
@@ -870,7 +907,7 @@ Use:  py -I poe_prices.py engine price item.txt      price an item copied with C
       py -I poe_prices.py engine track 8             re-run up to 8 watched searches, record disappeared listings
       py -I poe_prices.py engine eval                score the engine's past prices against disappeared listings
 """
-import contextlib, json, math, os, re, statistics, sys, time, urllib.parse, urllib.request
+import contextlib, copy, json, math, os, re, statistics, sys, time, urllib.parse, urllib.request
 from collections import defaultdict
 from datetime import datetime, timezone
 
@@ -1570,8 +1607,24 @@ def judge(pool):
     return {"price": price, "used": used, "near": near, "roof": roof}
 
 
+SEARCH_TTL = 300   # an identical search within 5 minutes is answered from memory (as Awakened PoE Trade does): checking the
+_searches = {}     # same item again, or the craft advisor after a price check, costs no trade searches (log: 2-4 checks in a row)
+
+
 def run(q, league, me, rate, fetch=10, enough=None):
-    """One search + fetch of the cheapest. -> (total, [listing], search id)."""
+    """One search + fetch of the cheapest. -> (total, [listing], search id). Remembered for SEARCH_TTL seconds."""
+    key = json.dumps([q, league, sorted(me), fetch, enough], sort_keys=True)
+    hit = _searches.get(key)
+    if hit and time.time() - hit[0] < SEARCH_TTL:
+        return copy.deepcopy(hit[1])   # a copy: pricing marks and removes things on the listings
+    out = _run(q, league, me, rate, fetch, enough)
+    _searches[key] = (time.time(), copy.deepcopy(out))
+    for k in [k for k, v in _searches.items() if time.time() - v[0] >= SEARCH_TTL]:
+        del _searches[k]
+    return out
+
+
+def _run(q, league, me, rate, fetch=10, enough=None):
     res = base.call("POST", "/api/trade/search/" + urllib.parse.quote(league), {"query": q, "sort": {"price": "asc"}})
     out, now = [], datetime.now(timezone.utc)
     ids = res.get("result", [])[:fetch]
@@ -1588,6 +1641,7 @@ def run(q, league, me, rate, fetch=10, enough=None):
             out.append({"id": r.get("id"), "text": "%g %s" % (lst["price"]["amount"], lst["price"]["currency"]), "chaos": c,
                         "age_days": (now - datetime.fromisoformat(lst["indexed"].replace("Z", "+00:00"))).days,
                         "instant": "fee" in lst, "item": listing_item(r.get("item") or {}),
+                        "seller": (lst.get("account") or {}).get("name", "").lower(),
                         "pseudo": (r.get("item") or {}).get("pseudoMods")})
     out.sort(key=lambda l: l["chaos"])
     return res.get("total", 0), out, res.get("id", "")
@@ -1603,6 +1657,30 @@ CRAFT_RAISES = {"+# to maximum life": {"life"}, "+#% to fire resistance": {"eler
                 "+# to maximum energy shield": {"es", "defence"}, "+# to all attributes": {"str", "dex", "int", "life"},
                 "adds # to # physical damage": {"pdps"}, "adds # to # fire damage": {"edps"}, "adds # to # cold damage": {"edps"},
                 "adds # to # lightning damage": {"edps"}, "#% increased attack speed": {"pdps", "edps"}, "#% increased spell damage": {"spelldmg"}}
+
+
+def base_floor(out, text, it, league, rate):
+    """Rares: never priced under what the bare base sells for (base.base_value). Changes nothing when the price is higher."""
+    try:
+        bv = base.base_value(text, it, league)
+    except Exception:
+        bv = None
+    if not bv or bv["chaos"] < 2:   # a 1c base is no floor at all: every price is at least 1c
+        return out
+    floor = base.tidy(bv["chaos"], rate)
+    what = "item level %d%s %s" % (bv["ilvl"], " " + bv["variant"] if bv["variant"] else "", it["base"])
+    out["base_chaos"] = floor
+    p = out.get("suggested_chaos")
+    if p is None or p < floor:
+        out["suggested_chaos"] = out["fair_chaos"] = floor
+        out["source"] = "the base alone: a plain %s sells for %s on poe.ninja" % (what, fmt(floor, rate))
+        note = ("priced at its base: a plain %s sells for %s (poe.ninja, %d sold), more than items with stats like yours are "
+                "listed for - scouring it (Orb of Scouring) and selling it as a base is the other option" % (what, fmt(floor, rate), bv["count"]))
+        out["notes"] = "; ".join(x for x in (note, out.get("notes")) if x)
+        if p is None:
+            out["confidence"] = "Low"
+            out["low_conf"] = "; ".join(x for x in (out.get("low_conf"), "no comparable listings: this is the value of the base only") if x)
+    return out
 
 
 def stale_cut(c, rate):
@@ -1701,9 +1779,12 @@ def _check(text, league, rate, me=""):
     mod_keys = [k for k in keys if k["kind"] in ("mod", "total")]
     partial = {}   # id(query) -> how many of the stats it needed
     # Rares only: their listings are then compared with mine stat by stat (below), which tells which one each is missing
-    if (not any(f[1] for f in found) and it["rarity"] == "Rare" and len(mod_keys) >= 3
+    # With weapon DPS or defences (always required) it may go down to 1 of the others (Spirit Thresher: physical DPS plus bleed
+    # damage and resistances, no mace has both - no price at all); without them, never fewer than 2 stats
+    hard = any(k["kind"] in ("weapon", "defence") for k in keys)
+    if (not any(f[1] for f in found) and it["rarity"] == "Rare" and len(mod_keys) >= (2 if hard else 3)
             and not any(k["kind"] == "enchant" for k in keys)):
-        for need in range(len(mod_keys) - 1, max(1, len(mod_keys) - 3), -1):
+        for need in range(len(mod_keys) - 1, max(1 if hard else 2, len(mod_keys) - 2) - 1, -1):
             q = build(it, keys, "like", wide, need=need)
             total, listings, sid = run(q, league, mine, rate, fetch=20, enough=10)
             trail.append("any %d of the %d key stats, wider: %d" % (need, len(mod_keys), total))
@@ -1756,6 +1837,8 @@ def _check(text, league, rate, me=""):
                 if "worse" in l:
                     pool.setdefault(l["id"], l)
         judged = judge(list(pool.values())) if pool else None
+    # every listing counts, also several from one seller: copies a buyer can take at that price ARE the market (tried counting each
+    # seller once, as Awakened PoE Trade groups them for display: three real 8c copies then made the price 15c, above them)
     use = list(like)
     # bait: much cheaper than the next one in share AND in chaos (2c next to 4c is just a cheap item, not bait: Kraken Scar)
     # - and only a FRESH one: listings are instant buyout, so a cheap one still there after a week is a real price nobody took
