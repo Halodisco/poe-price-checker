@@ -19,7 +19,7 @@ Each part below is the code of one former file. THIS file is the one to edit: th
 """
 import os, subprocess, sys, types
 
-VERSION = "1.0.4"
+VERSION = "1.0.5"
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 _PARTS = {}
@@ -1574,6 +1574,12 @@ CRAFT_RAISES = {"+# to maximum life": {"life"}, "+#% to fire resistance": {"eler
                 "adds # to # lightning damage": {"edps"}, "#% increased attack speed": {"pdps", "edps"}, "#% increased spell damage": {"spelldmg"}}
 
 
+def stale_cut(c, rate):
+    """About STALE_UNDERCUT under c, on a tidy price, never above c. Rounding the cut price DOWN to a tidy step made a 10% cut into
+    up to half (Tempest Call: cheapest 2c -> 1.8 -> 1c; 1 divine -> 0.9 -> 0.75 divine), so round to the nearest step instead."""
+    return min(base.tidy(c * (1 - STALE_UNDERCUT), rate), c)
+
+
 def unsold_days(l):
     """Days a listing has sat unsold: its age when it is instant buyout (anyone could have bought it), 0 when it is in person."""
     return l.get("age_days", 0) if l.get("instant", True) else 0
@@ -1695,8 +1701,8 @@ def _check(text, league, rate, me=""):
     inst = [l for l in use[:3] if l.get("instant", True)]
     slow = bool(inst) and all(unsold_days(l) >= STALE_DAYS for l in inst)
     if slow:
-        price = use[0]["chaos"] * (1 - STALE_UNDERCUT)
-        source = "%d%% under the cheapest like yours (unsold for %d+ days)" % (round(STALE_UNDERCUT * 100), min(unsold_days(l) for l in inst))
+        price = stale_cut(use[0]["chaos"], rate)
+        source = "about %d%% under the cheapest like yours (unsold for %d+ days)" % (round(STALE_UNDERCUT * 100), min(unsold_days(l) for l in inst))
         notes.append("the cheapest like yours have been listed for %d+ days without selling: expect a slow sale" % min(unsold_days(l) for l in inst))
     for l in use[:1 if (slow or few) else 3]:
         l["used"] = True
@@ -1729,7 +1735,7 @@ def _check(text, league, rate, me=""):
             for l in use:
                 l["used"] = True
         if slow:
-            price *= 1 - STALE_UNDERCUT
+            price = stale_cut(price, rate)
             notes.append("the listings this comes from have been up for %d+ days without selling: expect a slow sale" % min(unsold_days(l) for l in inst))
         like = sorted({l["id"]: l for l in judged["near"] + use}.values(), key=lambda l: l["chaos"])
         for l in like:
@@ -1762,7 +1768,7 @@ def _check(text, league, rate, me=""):
             out["notes"] = "everything found has important stats yours doesn't, listed from %s: yours is worth less than that, how much less the listings don't show" % fmt(roof, rate)
         return base.add_ninja(out, it, league, rate)
     n = len(use)
-    out["suggested_chaos"] = out["fair_chaos"] = base.tidy(price, rate, down=bool(slow or (ceil is not None and price == ceil) or (judged and judged["roof"])))
+    out["suggested_chaos"] = out["fair_chaos"] = base.tidy(price, rate, down=bool((ceil is not None and price == ceil) or (judged and judged["roof"])))
     out["source"] = source
     out["cheapest_chaos"] = like[0]["chaos"] if like else None
     # Low confidence, each with its reason: few comparables; key stats left out (the comparables are then WORSE items, so the price
@@ -1786,8 +1792,8 @@ def _check(text, league, rate, me=""):
         else:
             reasons.append("no close match with every key stat: priced from items WITHOUT %s, so yours is probably worth more" % ", ".join(left_out))
     if capped and typical is not None and typical > DISAGREE * price and typical - price >= BAIT_GAP:
-        reasons.append("items like yours are listed around %s, but %d about as good or better are listed for %s or less" % (
-            fmt(typical, rate), len([c for c in ceiling if c["chaos"] <= ceil]), fmt(ceil, rate)))
+        reasons.append("%s listed at %s, but %d about as good or better are listed for %s or less" % (
+            "the one close match is" if n == 1 else "items like yours are", fmt(typical, rate), len([c for c in ceiling if c["chaos"] <= ceil]), fmt(ceil, rate)))
     if judged:
         out.pop("range_chaos", None)
         out["judged"] = True
