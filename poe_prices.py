@@ -19,7 +19,7 @@ Each part below is the code of one former file. THIS file is the one to edit: th
 """
 import os, subprocess, sys, types
 
-VERSION = "1.0.5"
+VERSION = "1.0.6"
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 _PARTS = {}
@@ -35,7 +35,7 @@ the engine below does all pricing). Python 3.8+, no extra packages.
 
 Optional: set POESESSID env var if the trade site returns HTTP 403.
 """
-import json, math, os, re, statistics, sys, threading, time, urllib.error, urllib.parse, urllib.request
+import http.client, json, math, os, re, statistics, sys, threading, time, urllib.error, urllib.parse, urllib.request
 from datetime import datetime, timezone
 
 BASE = "https://www.pathofexile.com"
@@ -190,7 +190,8 @@ def _call(method, path, body=None):
         data = json.dumps(body).encode()
         headers["Content-Type"] = "application/json"
     kind = _rl_kind(path)
-    for _ in range(3):
+    net_retry = False
+    for _ in range(4):
         w = _rl_wait(kind)
         if w > MAX_RL_WAIT:
             raise RuntimeError("Trade site limit almost reached - wait about %d seconds, then try again" % math.ceil(w))
@@ -210,8 +211,20 @@ def _call(method, path, body=None):
                     raise RuntimeError("Trade site rate limit hit - wait about %d seconds, then try again" % wait_s)
                 time.sleep(wait_s)
                 continue
+            if e.code in (502, 503, 504) and not net_retry:
+                net_retry = True   # the site's servers hiccupped: one more try
+                time.sleep(3)
+                continue
             hint = " (blocked - try setting the POESESSID env var)" if e.code == 403 else ""
             raise RuntimeError("Trade site returned HTTP %d%s" % (e.code, hint))
+        except (OSError, http.client.HTTPException) as e:
+            # dropped connection / TLS hiccup / timeout (2026-11: 5 checks failed on "SSL: UNEXPECTED_EOF" or "handshake timed
+            # out", each fine when pasted again): try once more before giving up
+            if net_retry:
+                raise RuntimeError("Could not reach the trade site (%s) - check your connection and try again" % (getattr(e, "reason", None) or e))
+            net_retry = True
+            time.sleep(2)
+            continue
     raise RuntimeError("Rate limited repeatedly - wait a minute and retry")
 
 
@@ -296,6 +309,11 @@ def parse_item(text):
     if len(names) < 2:
         raise ValueError("Could not read item name and base type")
     it["name"], it["base"] = names[0], names[1]
+    # Foulborn uniques: the trade site knows them by the plain name plus its "Foulborn" filter (the full name was refused with
+    # HTTP 400: Foulborn The Formless Inferno, Foulborn Hand of Thought and Motion)
+    it["foulborn"] = it["rarity"] == "Unique" and it["name"].startswith("Foulborn ")
+    if it["foulborn"]:
+        it["name"] = it["name"][len("Foulborn "):]
     # weapon stats: searched as DPS filters instead of separate damage / attack speed mods
     pairs = lambda l: [(float(a), float(b)) for a, b in re.findall(r"(\d+(?:\.\d+)?)-(\d+(?:\.\d+)?)", l.split(":", 1)[1])]
     phys = ele = 0.0
@@ -438,9 +456,12 @@ def ninja_lines(league, typ):
 def ninja_unique(it, league):
     """poe.ninja's line for this unique (same name and base, same 5L / 6L), or None. Its price is for any rolls."""
     links = it.get("links", 0) if it["class"] in LINK_CLASSES and it.get("links", 0) >= 5 else 0
+    name = ("Foulborn " if it.get("foulborn") else "") + it["name"]   # poe.ninja keeps the Foulborn ones under their own name
     for typ in NINJA_UNIQUE_TYPES:
-        found = [l for l in ninja_lines(league, typ) if l.get("name") == it["name"] and l.get("baseType") == it["base"]
+        found = [l for l in ninja_lines(league, typ) if l.get("name") == name and l.get("baseType") == it["base"]
                  and (l.get("links") or 0) == links and (l.get("count") or 0) >= NINJA_MIN_COUNT]
+        if found and it.get("foulborn") and len({l.get("variant") for l in found}) > 1:
+            return None   # priced per Foulborn mod, which can't be told from here: a wrong one could be far off
         if found:
             plain = [l for l in found if not l.get("variant")] or found   # the normal version before special variants
             return dict(max(plain, key=lambda l: l.get("listingCount") or 0), _type=typ)
@@ -1375,8 +1396,9 @@ def drop_least(keys, n):
     return out
 
 
-def build(it, keys, mode, widen=1.0):
-    """Trade query. mode 'like': every key stat inside its window. mode 'ceiling': every key stat at least mine, no maximum."""
+def build(it, keys, mode, widen=1.0, need=None):
+    """Trade query. mode 'like': every key stat inside its window. mode 'ceiling': every key stat at least mine, no maximum.
+    need=N: of the mod / total stats, any N inside their window are enough (weapon DPS, defences, enchants still required)."""
     # "available" = instant buyout AND in person (seller online now); was "securable" = instant buyout only, which missed
     # listings a buyer also sees (155 vs 139 for one search, 2026-11-12). A listing says which it is: instant ones carry a "fee".
     q = {"status": {"option": "available"}, "stats": [{"type": "and", "filters": []}],
@@ -1384,6 +1406,8 @@ def build(it, keys, mode, widen=1.0):
                      "trade_filters": {"filters": {"price": {"option": "chaos_divine"}}}}}
     if it["rarity"] == "Unique":
         q["name"], q["type"] = it["name"], it["base"]
+        # a Foulborn copy has different mods from the normal one: compare each only with its own kind
+        q["filters"]["misc_filters"]["filters"]["mutated"] = {"option": "true" if it.get("foulborn") else "false"}
     else:
         cat = "jewel.cluster" if it["base"].endswith("Cluster Jewel") else base.CATEGORY.get(it["class"])
         if cat:
@@ -1418,6 +1442,10 @@ def build(it, keys, mode, widen=1.0):
             else:  # the same mod under several trade ids: an item has one of them
                 q["stats"].append({"type": "count", "value": {"min": 1}, "filters": f})
     q["stats"] = [g for g in q["stats"] if g["filters"]]
+    if need is not None and q["stats"]:
+        # one "count" group: an item matching any `need` of them is returned (a stat under several ids still counts once,
+        # since an item carries only one of those ids)
+        q["stats"] = [{"type": "count", "value": {"min": need}, "filters": [f for g in q["stats"] for f in g["filters"]]}]
     if wf:
         q["filters"]["weapon_filters"] = {"filters": wf}
     if af:
@@ -1630,7 +1658,24 @@ def _check(text, league, rate, me=""):
         found.append((total, listings, sid, widen, ks, q))
         if len(listings) >= MIN_LIKE:
             break
-    best = next((f for f in found if len(f[1]) >= MIN_LIKE), None) or next((f for f in found if len(f[1]) >= 3), None) or max(found, key=lambda f: len(f[1]))
+    # every step found NOTHING: usually one rare stat no listed item has (Death Bane: a max-roll poison-damage suffix that no sword
+    # on trade carries; the steps above drop the LEAST important stat first, so they kept it and found 0 each time, and the check
+    # ended with no price; its resistance was ALSO on only 12 swords). So: items with all but one of the stats, whichever one is
+    # missing; if still none, all but two (never fewer than 2 stats)
+    mod_keys = [k for k in keys if k["kind"] in ("mod", "total")]
+    partial = {}   # id(query) -> how many of the stats it needed
+    # Rares only: their listings are then compared with mine stat by stat (below), which tells which one each is missing
+    if (not any(f[1] for f in found) and it["rarity"] == "Rare" and len(mod_keys) >= 3
+            and not any(k["kind"] == "enchant" for k in keys)):
+        for need in range(len(mod_keys) - 1, max(1, len(mod_keys) - 3), -1):
+            q = build(it, keys, "like", wide, need=need)
+            total, listings, sid = run(q, league, mine, rate, fetch=20, enough=10)
+            trail.append("any %d of the %d key stats, wider: %d" % (need, len(mod_keys), total))
+            found.append((total, listings, sid, wide, keys, q))
+            partial[id(q)] = need
+            if listings:
+                break
+    best =next((f for f in found if len(f[1]) >= MIN_LIKE), None) or next((f for f in found if len(f[1]) >= 3), None) or max(found, key=lambda f: len(f[1]))
     total, like, sid, widen, used_keys, like_q = best
     left_out = [e["label"] for e in keys if e not in used_keys]
     # "ceiling": the cheapest items about as good as mine or better on ALL the key stats (each at least 90% of mine, no maximum) -
@@ -1747,7 +1792,7 @@ def _check(text, league, rate, me=""):
     for c in ceiling:
         if c.get("cap") and c["id"] not in shown:
             shown[c["id"]] = c
-    out = {"name": it["name"], "base": it["base"], "total": total, "listings": sorted(shown.values(), key=lambda l: l["chaos"]),
+    out = {"name": ("Foulborn " if it.get("foulborn") else "") + it["name"], "base": it["base"], "total": total, "listings": sorted(shown.values(), key=lambda l: l["chaos"]),
            "summary": ", ".join(e["label"] for e in used_keys) + (" (roll quality / totals within range%s)" % (", widened" if widen > 1 else "")),
            "left_out": left_out, "ignored": [e["label"] for e in ignored], "dead": dead, "unmatched": [],
            "link": "%s/trade/search/%s/%s" % (base.BASE, urllib.parse.quote(league), sid), "level": "engine | " + "; ".join(trail),
@@ -1799,6 +1844,10 @@ def _check(text, league, rate, me=""):
         out["judged"] = True
         out["summary"] = "the %d listings most like yours, compared stat by stat" % len(judged["near"])
         reasons = ["nothing listed is a close match: this is a judgement from how the nearest listings' stats compare with yours"]
+    elif id(like_q) in partial and not by_close:
+        out["summary"] = "any %d of: %s" % (partial[id(like_q)], ", ".join(e["label"] for e in mod_keys))
+        reasons.append("nothing listed has all your key stats: priced from items with %d of the %d, so yours may be worth more" % (
+            partial[id(like_q)], len(mod_keys)))
     low = "; ".join(reasons)
     if reasons:
         out["confidence"] = "Low"
