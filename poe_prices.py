@@ -19,7 +19,7 @@ Each part below is the code of one former file. THIS file is the one to edit: th
 """
 import os, subprocess, sys, types
 
-VERSION = "1.0.17"
+VERSION = "1.0.18"
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 _PARTS = {}
@@ -2134,7 +2134,7 @@ def _check(text, league, rate, me=""):
     # 2026-12-10). Kept as references: the price marks (used / close / cap / bait) are read when the line is written.
     # (new rare search: the ceiling IS the first search's listings - logged once)
     fetched = [(i, l) for i, f in enumerate(found) for l in f[1]] + ([] if new_flow else [("ceiling", l) for l in ceiling])
-    out = {"_fetched": fetched, "_keys": [e["label"] for e in keys], "rarity": it["rarity"], "used_keys": [e["label"] for e in used_keys],
+    out = {"_fetched": fetched, "_keys": [e["label"] for e in keys],
            "name": ("Foulborn " if it.get("foulborn") else "") + it["name"], "base": it["base"], "total": total, "listings": sorted(shown.values(), key=lambda l: l["chaos"]),
            "summary": ", ".join(e["label"] for e in used_keys) + (" (roll quality / totals within range%s)" % (", widened" if widen > 1 else "")),
            "left_out": left_out, "ignored": [e["label"] for e in ignored], "dead": dead, "unmatched": [],
@@ -2741,33 +2741,9 @@ DEFAULTS = {
     "auto_rate": True,                # look up today's chaos-per-divine rate from the trade site; the last rate read is saved and used if a lookup fails
     "rate_refresh_minutes": 30,
     "craft_advisor": False,           # after the price, check which bench crafts / 6-link upgrade are worth doing (about 40 s, extra searches)
-    "theme": "gilded",                # the box's look: gilded, exile, slate, parchment, contrast or terminal
 }
 
-# markers build_content gives each line (the box draws them in the theme's own colours, see THEMES below)
-FG, DIM, GOLD, GREEN, WARN = "#d8dde6", "#8a94a6", "#e6c36a", "#7fd18b", "#e0a030"
-NAME_COLOURS = {"Rare": "#e8d36a", "Unique": "#c8803a", "Magic": "#8888ff", "Gem": "#1ba29b", "Currency": "#aa9e82"}
-CHIP_ON, CHIP_ON_FG, CHIP_OFF, CHIP_OFF_FG = "#1e3324", "#9fe0aa", "#3a2e16", "#e6c36a"
-
-# the box's look: "theme" in poe_overlay_config.json picks one (fonts are ones Windows ships with)
-_K = ("bg", "head", "trim", "row2", "line", "fg", "dim", "name", "base", "price", "green", "gold",
-      "chip_on", "chip_on_fg", "chip_off", "chip_off_fg", "bar", "f_name", "f_price", "f_body")
-THEMES = {
-    "gilded":   dict(zip(_K, ("#12151c", "#1a1f29", "#6b5a2e", "#161a23", "#222836", "#d8dde6", "#8a94a6", "#e8d36a", "#c9b98a", "#7fd18b",
-                              "#7fd18b", "#e6c36a", "#1e3324", "#9fe0aa", "#3a2e16", "#e6c36a", "#4a5262", "Georgia", "Segoe UI", "Segoe UI"))),
-    "exile":    dict(zip(_K, ("#0c0b09", "#1c1710", "#8a6d3b", "#15120d", "#3a2f1e", "#c8bfa8", "#7d7462", "#ffff77", "#b8a67a", "#f2e3b3",
-                              "#8fd18a", "#e6b85c", "#23301f", "#a6e39c", "#33290f", "#e6c36a", "#6f5a34", "Palatino Linotype", "Cambria", "Constantia"))),
-    "slate":    dict(zip(_K, ("#1e2128", "#262a33", "#262a33", "#22262e", "#30343e", "#d5d9e0", "#8b93a1", "#f0d264", "#8b93a1", "#ffffff",
-                              "#5fd08a", "#f0b450", "#20382b", "#7fe0a3", "#3a3020", "#f0c060", "#4b5263", "Segoe UI Semibold", "Segoe UI Light", "Segoe UI"))),
-    "parchment": dict(zip(_K, ("#efe6d2", "#ddd0b3", "#5a4426", "#e6dbc3", "#c9b993", "#2b2418", "#6e6250", "#7a4f00", "#6e6250", "#1f1a12",
-                               "#1f7a35", "#9a6a00", "#cfe5c8", "#1f5e2c", "#ecd9a8", "#7a5200", "#8c7a58", "Book Antiqua", "Georgia", "Calibri")),
-                     rarity_names=False),
-    "contrast": dict(zip(_K, ("#000000", "#111111", "#ffffff", "#141414", "#5a5a5a", "#ffffff", "#bdbdbd", "#ffee00", "#bdbdbd", "#ffffff",
-                              "#00e05a", "#ffb000", "#00e05a", "#000000", "#ffb000", "#000000", "#8a8a8a", "Bahnschrift SemiBold", "Bahnschrift", "Segoe UI Semibold"))),
-    "terminal": dict(zip(_K, ("#0b1416", "#102226", "#1f6f6a", "#0f1c1f", "#1c3438", "#cfe8e4", "#6f9792", "#e9d36b", "#6f9792", "#7ff0e0",
-                              "#6ee07a", "#f2b84b", "#12352a", "#7ef0a0", "#3a2c10", "#f2c15a", "#2f6b66", "Consolas", "Consolas", "Consolas"))),
-}
-THEME = THEMES["gilded"]
+BG, FG, DIM, GOLD, GREEN, WARN, LINE = "#161c26", "#d8dde6", "#8a94a6", "#e6c36a", "#7fd18b", "#e0a030", "#2c3647"
 
 
 # ---------------------------------------------------------------- formatting (no GUI, easy to test)
@@ -2792,19 +2768,13 @@ def ago(days):
 def build_content(out, rate):
     """Turn the price checker's result into what the overlay shows."""
     c = {"title": out.get("name", ""), "base": out.get("base", ""), "main": "", "main_color": FG, "label": "",
-         "notes": "", "rows": [], "link": out.get("link"), "tips": [],
-         "title_color": NAME_COLOURS.get(out.get("rarity"), GOLD)}
-    # stat chips: green = searched, gold = left out to find enough items
-    cut = lambda s: s if len(s) <= 34 else s[:33] + "…"
-    c["chips"] = [(cut(s), CHIP_ON, CHIP_ON_FG) for s in out.get("used_keys", [])] + \
-                 [(cut(s.replace("+#% to ", "").replace("+# to ", "").replace("#% ", "").replace("# ", "").strip()) + " (left out)", CHIP_OFF, CHIP_OFF_FG)
-                  for s in out.get("left_out", [])]
+         "notes": "", "rows": [], "link": out.get("link"), "tips": []}
     if out.get("dead"):
         c["tips"].append(("Useless on this item type (not searched): " + "; ".join(out["dead"]), WARN))
     oa = out.get("open_affixes")
     if oa:
         c["tips"].append(("%d open affix%s (%d prefix, %d suffix): room to craft, try Ctrl+F" % (oa["prefix"] + oa["suffix"], "es" if oa["prefix"] + oa["suffix"] > 1 else "", oa["prefix"], oa["suffix"]), DIM))
-    # the box: price, a chart of where the listings sit, the searched stats as chips, then the listings
+    # layout B (compact): price + confidence, a strip showing where the listings sit, one line on what was matched, then the listings
     clean = lambda s: s.replace("+#% to ", "").replace("+# to ", "").replace("#% ", "").replace("# ", "").strip()
     if out.get("summary"):
         c["summary"] = "Matched: " + out["summary"].replace("+-", "±")
@@ -2824,14 +2794,11 @@ def build_content(out, rate):
     n_used = len([l for l in out.get("listings", []) if l.get("used")])
     c["main"], c["main_color"] = fmt_price(out["suggested_chaos"], rate), GREEN
     if out.get("range_chaos"):   # a key stat was left out: floor (items without it) - roof (items as good or better on everything)
-        c["main"] = "%s – %s" % (fmt_price(out["range_chaos"][0], rate), fmt_price(out["range_chaos"][1], rate))
+        c["main"] = "%s - %s" % (fmt_price(out["range_chaos"][0], rate), fmt_price(out["range_chaos"][1], rate))
     elif out.get("at_least"):   # only weaker items listed: a floor, nothing as good or better to set the top
         c["main"] = "at least " + c["main"]
     total = out.get("total", 0)
     c["side"] = "%d similar listed" % total
-    sc = out["suggested_chaos"]   # the other currency under the count: chaos for a divine price, divine for a chaos one
-    c["side2"] = "%dc" % round(sc) if sc >= rate else ("%.2gd" % (sc / rate) if sc >= 0.05 * rate else "")
-    c["mine"] = sc
     c["label"] = "middle of the 3 cheapest" if n_used >= 3 else "from the %d cheapest" % n_used
     if out.get("at_least"):
         c["label"] = "only weaker items are listed"
@@ -2998,8 +2965,6 @@ class App:
     def __init__(self, cfg, checker, demo=False):
         import tkinter as tk
         self.tk = tk
-        global THEME
-        THEME = THEMES.get(str(cfg.get("theme", "gilded")).strip().lower(), THEMES["gilded"])
         self.cfg, self.checker, self.demo = cfg, checker, demo
         self.rate = float(cfg["chaos_per_divine"])
         # today's rate is read in the background (rate_loop). Until then: the last rate that was read (saved by the engine), which is
@@ -3084,14 +3049,14 @@ class App:
     def demo_show(self):
         x, y = self.root.winfo_screenwidth() // 2 - 200, self.root.winfo_screenheight() // 3
         self.pos = (x, y)
-        out = {"name": "Cataclysm Road", "base": "Two-Toned Boots", "rarity": "Rare", "suggested_chaos": 12, "fair_chaos": 12, "total": 23,
-               "used_keys": ["+94 to maximum Life", "30% increased Movement Speed", "+42% to Fire Resistance", "Regenerate 48.2 Life per second"],
-               "left_out": ["#% increased Stun and Block Recovery"], "open_affixes": {"prefix": 0, "suffix": 1},
-               "listings": [{"chaos": 3, "age_days": 0, "weaker": 30}, {"chaos": 10, "age_days": 0, "used": True, "close": True},
-                            {"chaos": 12, "age_days": 2, "used": True, "close": True}, {"chaos": 14, "age_days": 0, "used": True, "close": True},
-                            {"chaos": 22, "age_days": 3, "close": True},
-                            {"chaos": 40, "age_days": 8, "cap": True, "why": "+2 res"}, {"chaos": 160, "age_days": 1, "more_mods": True, "why": "+1 suffix"}],
-               "link": "https://www.pathofexile.com/trade"}
+        out = {"name": "Grim Grasp", "base": "Coral Ring", "suggested_chaos": 40, "fair_chaos": 40, "total": 7, "confidence": "Medium",
+               "summary": "3 of 3 mods, implicit within +-20%",
+               "matched": [{"text": "+97 to maximum life", "range": "78-116"}, {"text": "Regenerate 22.4 life per second", "range": "18-26"},
+                           {"text": "Adds 4 to 7 physical damage to attacks", "range": "5-6"}, {"text": "+24 to maximum life (implicit)", "range": "20-28"}],
+               "ignored": ["+# to strength", "+# to accuracy rating", "+# to maximum mana"], "notes": "skipped a lowest listing of 5",
+               "listings": [{"text": "5 chaos", "chaos": 5, "age_days": 1, "bait": True}, {"text": "30 chaos", "chaos": 30, "age_days": 2, "used": True},
+                            {"text": "40 chaos", "chaos": 40, "age_days": 0, "used": True}, {"text": "150 chaos", "chaos": 150, "age_days": 8, "used": True},
+                            {"text": "1 divine", "chaos": 130, "age_days": 0, "more_mods": True}], "link": "https://www.pathofexile.com/trade"}
         self.show(build_content(out, self.rate))
 
     # ---- event loop
@@ -3226,150 +3191,84 @@ class App:
             w.attributes("-alpha", 1.0)   # solid: at 0.96 the game's text showed through the box
         except Exception:
             pass
-        T = THEME
-        bg, fg, dim = T["bg"], T["fg"], T["dim"]
-        outer = tk.Frame(w, bg=T["trim"], padx=1, pady=1)
+        outer = tk.Frame(w, bg=GOLD, padx=1, pady=1)
         outer.pack()
-        box = tk.Frame(outer, bg=bg)
-        box.pack()
+        f = tk.Frame(outer, bg=BG, padx=12, pady=10)
+        f.pack()
         wrap = 380
-        fb = lambda size=9, style="": (T["f_body"], size, style) if style else (T["f_body"], size)
-        # ---- header band: item name (rarity colour, serif) and base type, centred like the game's tooltips
-        head = tk.Frame(box, bg=T["head"], padx=14, pady=8)
+        head = tk.Frame(f, bg=BG)
         head.pack(fill="x")
-        tk.Label(head, text=c["title"], bg=T["head"], fg=c.get("title_color", T["name"]) if T.get("rarity_names", True) else T["name"],
-                 font=(T["f_name"], 13), wraplength=wrap).pack()
+        tk.Label(head, text=c["title"], bg=BG, fg=GOLD, font=("Segoe UI", 12, "bold"), anchor="w", justify="left", wraplength=wrap - 80).pack(side="left")
         if c["base"]:
-            tk.Label(head, text=c["base"], bg=T["head"], fg=T["base"], font=(T["f_name"], 10)).pack()
-        tk.Frame(box, bg=T["trim"], height=1).pack(fill="x")
-        f = tk.Frame(box, bg=bg, padx=14, pady=8)
-        f.pack(fill="x")
+            tk.Label(f, text=c["base"], bg=BG, fg=DIM, font=("Segoe UI", 9), anchor="w").pack(fill="x")
+        def two_cols(left, right, lcol=FG, rcol=DIM, size=9):
+            r = tk.Frame(f, bg=BG)
+            r.pack(fill="x")
+            tk.Label(r, text=left if len(left) <= 44 else left[:43] + "…", bg=BG, fg=lcol, font=("Consolas", size), anchor="w").pack(side="left")
+            tk.Label(r, text=right, bg=BG, fg=rcol, font=("Consolas", size), anchor="e").pack(side="right", padx=(10, 0))
 
-        def divider(pady=7):
-            tk.Frame(f, bg=T["line"], height=1).pack(fill="x", pady=pady)
-
-        # ---- the price, big; how many are listed and the other currency on the right
         if c["main"]:
-            top = tk.Frame(f, bg=bg)
+            tk.Frame(f, bg=LINE, height=1).pack(fill="x", pady=6)
+            top = tk.Frame(f, bg=BG)
             top.pack(fill="x")
-            left = tk.Frame(top, bg=bg)
-            left.pack(side="left", anchor="s")
-            tk.Label(left, text=c["main"], bg=bg, fg=T["price"] if c["main_color"] == GREEN else c["main_color"],
-                     font=(T["f_price"], 24, "bold"), anchor="w").pack(anchor="w")
-            if c["label"]:
-                tk.Label(left, text=c["label"], bg=bg, fg=dim, font=fb(9), anchor="w").pack(anchor="w")
-            right = tk.Frame(top, bg=bg)
-            right.pack(side="right", anchor="s")
+            tk.Label(top, text=c["main"], bg=BG, fg=c["main_color"], font=("Segoe UI", 22, "bold"), anchor="w").pack(side="left")
             if c.get("side"):
-                tk.Label(right, text=c["side"], bg=bg, fg=fg, font=fb(9), anchor="e").pack(anchor="e")
-            if c.get("side2"):
-                tk.Label(right, text=c["side2"], bg=bg, fg=dim, font=fb(9), anchor="e").pack(anchor="e")
-        # ---- price spread: listings grouped in bars (cheapest left, log scale), your price marked
-        if c.get("strip") and len(c["strip"]) >= 2:
-            divider()
-            W, H, pad, nb = wrap, 56, 4, 14
-            cv = tk.Canvas(f, width=W, height=H, bg=bg, highlightthickness=0)
-            cv.pack(fill="x")
+                tk.Label(top, text=c["side"], bg=BG, fg=DIM, font=("Segoe UI", 9)).pack(side="left", padx=(10, 0), pady=(10, 0))
+            tk.Label(f, text=c["label"], bg=BG, fg=DIM, font=("Segoe UI", 9), anchor="w").pack(fill="x")
+        if c.get("strip") and len(c["strip"]) >= 2:  # where the listings sit, cheapest left (log scale)
+            W, H, pad = wrap, 30, 6
+            cv = tk.Canvas(f, width=W, height=H, bg=BG, highlightthickness=0)
+            cv.pack(fill="x", pady=(6, 0))
             prices = [p for p, _ in c["strip"]]
             lo, hi = math.log(max(min(prices), 0.5)), math.log(max(max(prices), 0.5))
-            frac = lambda p: (math.log(max(p, 0.5)) - lo) / (hi - lo) if hi > lo else 0.5
-            bins = {}
-            for p, col in c["strip"]:
-                b = min(nb - 1, int(frac(p) * nb))
-                n, cols = bins.get(b, (0, []))
-                bins[b] = (n + 1, cols + [col])
-            most = max(n for n, _ in bins.values())
-            bw = (W - 2 * pad) / nb
-            base_y = 40
-            cv.create_line(pad, base_y, W - pad, base_y, fill=T["line"])
-            for b, (n, cols) in bins.items():
-                col = T["green"] if GREEN in cols else T["gold"] if GOLD in cols else T["bar"]
-                h = 6 + 28 * n / most
-                x = pad + b * bw
-                cv.create_rectangle(x + 2, base_y - h, x + bw - 2, base_y, fill=col, outline="")
-            if c.get("mine"):
-                x = pad + (W - 2 * pad) * min(1, max(0, frac(c["mine"])))
-                cv.create_line(x, 2, x, base_y, fill=T["name"], dash=(2, 2))
-                cv.create_text(x + 4 if x < W - 50 else x - 4, 7, text="yours", anchor="w" if x < W - 50 else "e", fill=T["name"], font=fb(8))
-            cv.create_text(pad, 50, text=fmt_price(min(prices), self.rate), anchor="w", fill=dim, font=fb(8))
-            cv.create_text(W - pad, 50, text=fmt_price(max(prices), self.rate), anchor="e", fill=dim, font=fb(8))
-        # ---- what was searched: one chip per stat (green = searched, gold = left out)
-        if c.get("chips"):
-            divider()
-            holder = tk.Frame(f, bg=bg)
-            holder.pack(fill="x")
-            line, used = None, wrap + 1
-            for text, cbg, cfg in c["chips"]:
-                kind_on = cbg == CHIP_ON
-                lab_bg, lab_fg = (T["chip_on"], T["chip_on_fg"]) if kind_on else (T["chip_off"], T["chip_off_fg"])
-                width = 9 + 6.2 * len(text)   # about right for 8-9 pt text; wraps chips to the next line
-                if used + width > wrap:
-                    line = tk.Frame(holder, bg=bg)
-                    line.pack(fill="x", anchor="w", pady=1)
-                    used = 0
-                tk.Label(line, text=text, bg=lab_bg, fg=lab_fg, font=fb(8), padx=5, pady=1).pack(side="left", padx=(0, 4))
-                used += width + 4
-        else:
-            if c.get("summary"):
-                tk.Label(f, text=c["summary"], bg=bg, fg=dim, font=fb(9), anchor="w", justify="left", wraplength=wrap).pack(fill="x", pady=(4, 0))
+            xpos = lambda p: pad + (W - 2 * pad) * ((math.log(max(p, 0.5)) - lo) / (hi - lo) if hi > lo else 0.5)
+            cv.create_line(pad, 10, W - pad, 10, fill=LINE, width=2)
+            used = [xpos(p) for p, col in c["strip"] if col == GREEN]
+            if used:
+                cv.create_line(min(used), 10, max(used), 10, fill=GREEN, width=2)
+            for p, col in sorted(c["strip"], key=lambda s: s[1] == GREEN):  # green ticks drawn last, on top
+                x = xpos(p)
+                cv.create_line(x, 3, x, 17, fill=col, width=2)
+            cv.create_text(pad, 25, text=fmt_price(min(prices), self.rate), anchor="w", fill=DIM, font=("Consolas", 8))
+            cv.create_text(W - pad, 25, text=fmt_price(max(prices), self.rate), anchor="e", fill=DIM, font=("Consolas", 8))
+        if c.get("summary"):
+            tk.Label(f, text=c["summary"], bg=BG, fg=DIM, font=("Segoe UI", 9), anchor="w", justify="left", wraplength=wrap).pack(fill="x", pady=(4, 0))
         for text, col in c.get("tips", []):
-            if "Ctrl+F" in text:
-                continue   # shown in the footer
-            tk.Label(f, text=text, bg=bg, fg=T["gold"] if col == WARN else dim, font=fb(9), anchor="w", justify="left", wraplength=wrap).pack(fill="x", pady=(4, 0))
-        if c.get("left_out") and not c.get("chips"):
-            tk.Label(f, text=c["left_out"], bg=bg, fg=T["gold"], font=fb(8), anchor="w", justify="left", wraplength=wrap).pack(fill="x", pady=(4, 0))
+            tk.Label(f, text=text, bg=BG, fg=col, font=("Segoe UI", 9), anchor="w", justify="left", wraplength=wrap).pack(fill="x", pady=(4, 0))
+        if c.get("left_out"):
+            tk.Label(f, text=c["left_out"], bg=BG, fg=WARN, font=("Segoe UI", 8), anchor="w", justify="left", wraplength=wrap).pack(fill="x", pady=(4, 0))
         if c.get("not_searched"):
-            tk.Label(f, text=c["not_searched"], bg=bg, fg=dim, font=fb(8), anchor="w", justify="left", wraplength=wrap).pack(fill="x", pady=(4, 0))
+            tk.Label(f, text=c["not_searched"], bg=BG, fg=DIM, font=("Segoe UI", 8), anchor="w", justify="left", wraplength=wrap).pack(fill="x", pady=(2, 0))
         if c.get("searches"):  # no match: what each search found
-            divider()
-            for label, n in [("SEARCH", "FOUND")] + c["searches"]:
-                r = tk.Frame(f, bg=bg)
-                r.pack(fill="x")
-                hdr = label == "SEARCH"
-                tk.Label(r, text=label if len(label) <= 48 else label[:47] + "…", bg=bg, fg=dim if hdr else fg, font=fb(8 if hdr else 9), anchor="w").pack(side="left")
-                tk.Label(r, text=str(n), bg=bg, fg=dim, font=fb(8 if hdr else 9), anchor="e").pack(side="right")
+            tk.Frame(f, bg=LINE, height=1).pack(fill="x", pady=6)
+            two_cols("SEARCH", "FOUND", DIM, DIM, 8)
+            for label, n in c["searches"]:
+                two_cols(label, str(n))
         if c.get("notes"):
-            tk.Label(f, text=c["notes"], bg=bg, fg=dim, font=fb(8), anchor="w", justify="left", wraplength=wrap).pack(fill="x", pady=(4, 0))
-        # ---- the listings: striped rows, a coloured edge on the ones that set (green) or capped (gold) the price
-        if c.get("rows"):
-            divider(pady=(7, 3))
-            for i, (price, age, tag, pcol) in enumerate(c["rows"]):
-                rbg = T["row2"] if i % 2 else bg
-                r = tk.Frame(f, bg=rbg)
+            tk.Label(f, text=c["notes"], bg=BG, fg=DIM, font=("Segoe UI", 8), anchor="w", justify="left", wraplength=wrap).pack(fill="x", pady=(4, 0))
+        if c.get("rows"):  # cheapest similar listings; green = the ones the price comes from
+            tk.Frame(f, bg=LINE, height=1).pack(fill="x", pady=6)
+            hdr = tk.Frame(f, bg=BG)
+            hdr.pack(fill="x")
+            tk.Label(hdr, text="PRICE", bg=BG, fg=DIM, font=("Consolas", 8), width=24, anchor="w").pack(side="left")
+            tk.Label(hdr, text="LISTED", bg=BG, fg=DIM, font=("Consolas", 8), anchor="w").pack(side="left")
+            for price, age, tag, pcol in c["rows"]:
+                r = tk.Frame(f, bg=BG)
                 r.pack(fill="x")
-                edge = T["green"] if pcol == GREEN else T["gold"] if pcol == GOLD else rbg
-                tk.Frame(r, bg=edge, width=2).pack(side="left", fill="y")
-                shown_col = T["green"] if pcol == GREEN else T["gold"] if pcol == GOLD else (dim if pcol == DIM else fg)
-                tk.Label(r, text=price, bg=rbg, fg=shown_col, font=fb(10), width=12, anchor="w", padx=4).pack(side="left")
-                tk.Label(r, text=age, bg=rbg, fg=dim, font=fb(9), width=9, anchor="w").pack(side="left")
+                tk.Label(r, text=price, bg=BG, fg=pcol, font=("Consolas", 10), width=19, anchor="w").pack(side="left")
+                tk.Label(r, text=age, bg=BG, fg=DIM, font=("Consolas", 10), width=11, anchor="w").pack(side="left")
                 if tag:
-                    tk.Label(r, text=tag, bg=rbg, fg=T["gold"] if pcol == GOLD or tag.startswith("better") else dim,
-                             font=fb(9), anchor="w").pack(side="left")
+                    tk.Label(r, text=tag, bg=BG, fg=WARN, font=("Consolas", 10), anchor="w").pack(side="left")
         if c.get("advice"):
-            divider()
-            tk.Label(f, text="Craft advice", bg=bg, fg=T["name"], font=(T["f_name"], 10), anchor="w").pack(fill="x")
+            tk.Frame(f, bg=LINE, height=1).pack(fill="x", pady=6)
+            tk.Label(f, text="CRAFT ADVISOR", bg=BG, fg=GOLD, font=("Segoe UI", 9, "bold"), anchor="w").pack(fill="x")
             for text, col in c["advice"]:
-                tk.Label(f, text=text, bg=bg, fg=T["green"] if col == GREEN else T["gold"] if col == WARN else (fg if col == FG else dim),
-                         font=fb(9), anchor="w", justify="left", wraplength=wrap).pack(fill="x", pady=(2, 0))
-        # ---- footer: trade link, craft hint, close (plain text links, no grey buttons)
-        tk.Frame(box, bg=T["line"], height=1).pack(fill="x")
-        bar = tk.Frame(box, bg=bg, padx=14, pady=6)
-        bar.pack(fill="x")
-
-        def link(parent, text, cmd, col, side):
-            l = tk.Label(parent, text=text, bg=bg, fg=col, font=fb(9), cursor="hand2")
-            l.pack(side=side)
-            l.bind("<Button-1>", lambda e: cmd())
-            l.bind("<Enter>", lambda e: l.config(fg=T["name"]))
-            l.bind("<Leave>", lambda e: l.config(fg=col))
-
+                tk.Label(f, text=text, bg=BG, fg=col, font=("Segoe UI", 9), anchor="w", justify="left", wraplength=wrap).pack(fill="x", pady=(2, 0))
+        bar = tk.Frame(f, bg=BG)
+        bar.pack(fill="x", pady=(8, 0))
         if c.get("link"):
-            link(bar, "Open trade site ↗", lambda: webbrowser.open(c["link"]), T["base"], "left")
-        link(bar, "Close", self.close, dim, "right")
-        hint = [t for t, _ in c.get("tips", []) if "Ctrl+F" in t]
-        if hint:
-            n = hint[0].split(" open")[0]
-            tk.Label(bar, text="%s open affix%s · Ctrl+F to craft" % (n, "" if n == "1" else "es"), bg=bg, fg=dim, font=fb(8)).pack(side="right", padx=(0, 14))
+            tk.Button(bar, text="Open trade site", command=lambda: webbrowser.open(c["link"]), bg=LINE, fg=FG, relief="flat", padx=8).pack(side="left")
+        tk.Button(bar, text="Close", command=self.close, bg=LINE, fg=FG, relief="flat", padx=8).pack(side="right")
         w.update_idletasks()
         sw, sh = w.winfo_screenwidth(), w.winfo_screenheight()
         ww, wh = w.winfo_reqwidth(), w.winfo_reqheight()
