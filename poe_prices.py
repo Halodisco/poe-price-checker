@@ -19,7 +19,7 @@ Each part below is the code of one former file. THIS file is the one to edit: th
 """
 import os, subprocess, sys, types
 
-VERSION = "1.0.21"
+VERSION = "1.0.22"
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 _PARTS = {}
@@ -2777,8 +2777,8 @@ def _xp(d, W, pad=8):
 
 
 def chart_gauge(cv, W, H, d):
-    """Cheap to dear as a coloured bar with a pointer at your price, and how many listings are cheaper / dearer."""
-    x, y0, y1 = _xp(d, W), 14, 24   # pointer above the bar, the end prices under it, the cheaper / dearer line at the bottom
+    """Cheap to dear as a coloured bar with a pointer at your price."""
+    x, y0, y1 = _xp(d, W), 14, 24   # pointer above the bar, the cheapest and dearest listing under its ends
     seg = 40
     for i in range(seg):   # green (cheap) to gold to orange (dear)
         t = i / (seg - 1)
@@ -2789,14 +2789,11 @@ def chart_gauge(cv, W, H, d):
     if d["mine"]:
         xm = x(d["mine"])
         cv.create_polygon(xm, y0 - 1, xm - 6, y0 - 10, xm + 6, y0 - 10, fill=FG, outline="")
-        cheaper = len([p for p, _ in d["items"] if p < d["mine"] * 0.999])
-        dearer = len([p for p, _ in d["items"] if p > d["mine"] * 1.001])
-        cv.create_text(W / 2, H - 14, text="%d listed cheaper  ·  %d dearer" % (cheaper, dearer), fill=DIM, font=("Segoe UI", 8))
     cv.create_text(8, y1 + 10, text=_short(d["lo"], d["rate"]), anchor="w", fill=DIM, font=("Consolas", 8))
     cv.create_text(W - 8, y1 + 10, text=_short(d["hi"], d["rate"]), anchor="e", fill=DIM, font=("Consolas", 8))
 
 
-GAUGE_H = 74
+GAUGE_H = 44
 
 def build_content(out, rate):
     """Turn the price checker's result into what the overlay shows."""
@@ -2855,10 +2852,12 @@ def build_content(out, rate):
         c["side"] = "%d listed on poe.ninja" % total
     # no High / Medium / Low badge or "LOW CONFIDENCE" line (your rule, 2026-12-10): the listings below already show which are
     # better, close or weaker than yours. The confidence is still worked out and logged (engine_price_log.jsonl) for testing.
-    if out.get("notes"):
-        c["notes"] = out["notes"]
+    # notes, without "skipped a lowest listing ..." (the listing itself says "bait, skipped"; the log keeps the note - your call, 2026-12-11)
+    notes = [n for n in (out.get("notes") or "").split("; ") if n and not n.startswith("skipped a lowest listing")]
+    if notes:
+        c["notes"] = "; ".join(notes)
     rows = sorted((l for l in out.get("listings", []) if l.get("chaos") is not None), key=lambda l: l["chaos"])[:10]
-    # price strip: each listing as a tick (green = the 3 the price comes from)
+    # for the gauge: each listing's price and kind (green = the 3 the price comes from)
     c["strip"] = [(l["chaos"], GOLD if l.get("cap") else GREEN if l.get("used") else (WARN if (l.get("more_mods") or l.get("bait")) else DIM)) for l in rows]
     tag = lambda l: (l["note"] if l.get("note") else "bait, skipped" if l.get("bait") else "better: %s" % l.get("why", "more mods") if l.get("cap")
                      else "better: %s" % (l.get("why") or "more mods") if l.get("more_mods")
