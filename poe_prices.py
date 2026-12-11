@@ -19,7 +19,7 @@ Each part below is the code of one former file. THIS file is the one to edit: th
 """
 import os, subprocess, sys, types
 
-VERSION = "1.0.19"
+VERSION = "1.0.20"
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 _PARTS = {}
@@ -2812,7 +2812,7 @@ def build_content(out, rate):
     rows = sorted((l for l in out.get("listings", []) if l.get("chaos") is not None), key=lambda l: l["chaos"])[:10]
     # price strip: each listing as a tick (green = the 3 the price comes from)
     c["strip"] = [(l["chaos"], GOLD if l.get("cap") else GREEN if l.get("used") else (WARN if (l.get("more_mods") or l.get("bait")) else DIM)) for l in rows]
-    tag = lambda l: (l["note"] if l.get("note") else "bait, skipped" if l.get("bait") else "better (%s), price set under it" % l.get("why", "more mods") if l.get("cap")
+    tag = lambda l: (l["note"] if l.get("note") else "bait, skipped" if l.get("bait") else "better: %s" % l.get("why", "more mods") if l.get("cap")
                      else "better: %s" % (l.get("why") or "more mods") if l.get("more_mods")
                      else "close match" if l.get("close")
                      else "about %d%% weaker than yours" % l["weaker"] if l.get("weaker")
