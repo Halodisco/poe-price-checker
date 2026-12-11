@@ -19,7 +19,7 @@ Each part below is the code of one former file. THIS file is the one to edit: th
 """
 import os, subprocess, sys, types
 
-VERSION = "1.0.12"
+VERSION = "1.0.13"
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 _PARTS = {}
@@ -999,7 +999,9 @@ def parse_mods(text):
         elif not adv:
             k = "explicit"
         # "Name: value" lines are item properties - except an enchant ("Added Small Passive Skills grant: 12% increased Fire Damage")
-        if k is None or (": " in l and k != "enchant") or l in ("Corrupted", "Mirrored", "Unidentified") or l.startswith(("Item Class", "Rarity", "Note")):
+        # ...and a cluster jewel's rolled "Added Small Passive Skills also grant: +18 to Evasion" (Dusk Stone: skipped, so listings
+        # that have the same lines counted as better than mine)
+        if k is None or (": " in l and k != "enchant" and not l.startswith("Added Small Passive Skills also grant")) or l in ("Corrupted", "Mirrored", "Unidentified") or l.startswith(("Item Class", "Rarity", "Note")):
             continue
         l = re.sub(r"\s+— Unscalable Value$", "", l)
         text_line = l
@@ -1380,6 +1382,14 @@ def key_stats(it, mods, role):
                 continue  # a fixed line: every copy of this unique has it, nothing to compare
             else:
                 wt = max(wt, 4)
+        if it["base"].endswith("Cluster Jewel"):
+            # a cluster jewel is bought for its notables; the small passives' extra "+18 to Evasion" is filler (Dusk Stone: the two
+            # small extras weighed more than Hulking Corpses itself)
+            kl = m["key"].lower()
+            if "added passive skill is " in kl:
+                wt = max(wt, 10)
+            elif kl.startswith("added small passive skills also grant"):
+                wt = min(wt, 0.75)   # two of them missing = ~12% worse: a jewel with the same notables stays a close match
         entry = {"label": fill(m["key"], m["vals"]) + (low_tier if wt < 3 else ""), "ids": ids, "value": v, "quality": m["quality"],
                  "range": rng, "weight": wt, "kind": "mod", "special": m["special"],
                  # a top-tier (1-2) roll of a stat that matters: a listing WITHOUT it can't be a close match, even when it was left
@@ -1672,6 +1682,10 @@ def listing_item(item):
                 text = m.get("description") or ""
             else:
                 k, text = kind, str(m)
+            # the site's link markup: "[affliction_notable_hulking_corpses|Hulking Corpses]" -> "Hulking Corpses", "[Spells]" ->
+            # "Spells" (Dusk Stone: every listing's notable went unrecognised, so all came out 100% worse than mine)
+            text = re.sub(r"\[([^\[\]|]*)\|([^\[\]]*)\]", r"\2", text)
+            text = re.sub(r"\[([^\[\]|]*)\]", r"\1", text)
             # third item: a fractured line, so it is compared with my fractured mod the same way (as its own key)
             lines += [(x.strip(), k, field == "fracturedMods") for x in text.split("\n") if x.strip()]
     ext = item.get("extended") or {}
