@@ -19,7 +19,7 @@ Each part below is the code of one former file. THIS file is the one to edit: th
 """
 import os, subprocess, sys, types
 
-VERSION = "1.0.23"
+VERSION = "1.0.24"
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 _PARTS = {}
@@ -361,10 +361,12 @@ def parse_item(text):
     qm = next((re.match(r"Quality:\s*\+?(\d+)%", l) for l in lines if l.startswith("Quality:")), None)
     it["quality"] = int(qm.group(1)) if qm else 0
     # largest linked group of sockets ("W-W-W-W-W W" -> 5); only matters for body armours
-    it["links"] = 0
+    it["links"], it["sockets"] = 0, 0
     for l in lines:
         if l.startswith("Sockets:"):
-            it["links"] = max((len(g.split("-")) for g in l.split(":", 1)[1].split()), default=0)
+            groups = l.split(":", 1)[1].split()
+            it["links"] = max((len(g.split("-")) for g in groups), default=0)
+            it["sockets"] = sum(len(g.split("-")) for g in groups)
     kind, under_header, special = "explicit", False, False
     it.update(prefixes=0, suffixes=0, crafted_n=0, headers=False, special_impl=set())
     for l in lines:
@@ -1613,6 +1615,10 @@ def build(it, keys, mode, widen=1.0, need=None):
             q["type"] = it["base"]
     if it["class"] in base.LINK_CLASSES and it.get("links", 0) >= 5:
         q["filters"]["socket_filters"] = {"filters": {"links": {"min": it["links"], "max": it["links"]}}}
+    elif it["class"] in ("Rings", "Amulets") and it.get("sockets") and it["rarity"] != "Unique":
+        # a socket on a ring holds a gem: only rings with a socket compare (Ghoul Band, an Unset Ring: 1c among all rings - your
+        # call, 2026-12-11). Uniques are searched by name, which already fixes their sockets.
+        q["filters"]["socket_filters"] = {"filters": {"sockets": {"min": it["sockets"]}}}
     wf, af, must = {}, {}, []
     for e in keys:
         if e["kind"] == "defence_floor":   # same kind of base: my main defence type at least half of mine, in every search
