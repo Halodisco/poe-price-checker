@@ -19,7 +19,7 @@ Each part below is the code of one former file. THIS file is the one to edit: th
 """
 import os, subprocess, sys, types
 
-VERSION = "1.0.18"
+VERSION = "1.0.19"
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 _PARTS = {}
@@ -501,7 +501,7 @@ def add_ninja(out, it, league, rate):
         return out
     c = nl["chaosValue"]
     out["ninja_chaos"] = c
-    note = "poe.ninja: %s for this unique with any rolls (%d listed)" % (("%gd" % round(c / rate, 2)) if c >= rate else "%gc" % round(c), nl.get("listingCount") or 0)
+    note = "poe.ninja: %s for this unique with any rolls (%d listed)" % (("%g div" % round(c / rate, 2)) if c >= rate else "%gc" % round(c), nl.get("listingCount") or 0)
     if out.get("suggested_chaos") is None:
         out["suggested_chaos"] = out["fair_chaos"] = tidy(c, rate)
         out["confidence"], out["low_conf"] = "Low", "no close copy on trade: poe.ninja's price for any rolls"
@@ -2247,7 +2247,7 @@ def ninja_check(out, rate):
 
 
 def fmt(c, rate):
-    return "%gd" % round(c / rate, 2) if c >= rate else "%gc" % round(c)
+    return "%g div" % round(c / rate, 2) if c >= rate else "%gc" % round(c)
 
 
 _exchange_cache = {}   # (league, type) -> (time, poe.ninja exchange overview)
@@ -2748,11 +2748,7 @@ BG, FG, DIM, GOLD, GREEN, WARN, LINE = "#161c26", "#d8dde6", "#8a94a6", "#e6c36a
 
 # ---------------------------------------------------------------- formatting (no GUI, easy to test)
 def fmt_price(c, rate):
-    """12c / 1.25d (your rule: c for chaos, d for divine - no words)."""
-    if c >= rate:
-        d = c / rate
-        return "%gd" % (round(d, 2) if d < 10 else round(d, 1))
-    return "%dc" % round(c) if c >= 1 else "%.2gc" % c
+    return "%.2f div (%dc)" % (c / rate, round(c)) if c >= rate else "%dc" % round(c) if c >= 1 else "%.2gc" % c
 
 
 def ago(days):
@@ -2794,7 +2790,8 @@ def build_content(out, rate):
     n_used = len([l for l in out.get("listings", []) if l.get("used")])
     c["main"], c["main_color"] = fmt_price(out["suggested_chaos"], rate), GREEN
     if out.get("range_chaos"):   # a key stat was left out: floor (items without it) - roof (items as good or better on everything)
-        c["main"] = "%s - %s" % (fmt_price(out["range_chaos"][0], rate), fmt_price(out["range_chaos"][1], rate))
+        short = lambda x: "%.1f div" % (x / rate) if x >= rate else "%dc" % round(x)
+        c["main"] = "%s - %s" % (short(out["range_chaos"][0]), short(out["range_chaos"][1]))
     elif out.get("at_least"):   # only weaker items listed: a floor, nothing as good or better to set the top
         c["main"] = "at least " + c["main"]
     total = out.get("total", 0)
