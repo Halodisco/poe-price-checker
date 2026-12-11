@@ -19,7 +19,7 @@ Each part below is the code of one former file. THIS file is the one to edit: th
 """
 import os, subprocess, sys, types
 
-VERSION = "1.0.24"
+VERSION = "1.0.25"
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 _PARTS = {}
@@ -1586,6 +1586,15 @@ def drop_least(keys, n):
     return out
 
 
+SOCKET_LINE = re.compile(r"Has \d+ Sockets?$")
+
+
+def socketed_jewellery(it):
+    """A rare ring / amulet with sockets (an Unset Ring): only ones with as many sockets compare - a socket holds a gem (Ghoul
+    Band: 1c among all rings; your call, 2026-12-11). Uniques are searched by name, which already fixes their sockets."""
+    return it["class"] in ("Rings", "Amulets") and it.get("sockets", 0) > 0 and it["rarity"] != "Unique"
+
+
 def build(it, keys, mode, widen=1.0, need=None):
     """Trade query. mode 'like': every key stat inside its window. mode 'ceiling': every key stat at least mine, no maximum.
     need=N: of the mod / total stats, any N inside their window are enough (weapon DPS, defences, enchants still required)."""
@@ -1615,9 +1624,7 @@ def build(it, keys, mode, widen=1.0, need=None):
             q["type"] = it["base"]
     if it["class"] in base.LINK_CLASSES and it.get("links", 0) >= 5:
         q["filters"]["socket_filters"] = {"filters": {"links": {"min": it["links"], "max": it["links"]}}}
-    elif it["class"] in ("Rings", "Amulets") and it.get("sockets") and it["rarity"] != "Unique":
-        # a socket on a ring holds a gem: only rings with a socket compare (Ghoul Band, an Unset Ring: 1c among all rings - your
-        # call, 2026-12-11). Uniques are searched by name, which already fixes their sockets.
+    elif socketed_jewellery(it):
         q["filters"]["socket_filters"] = {"filters": {"sockets": {"min": it["sockets"]}}}
     wf, af, must = {}, {}, []
     for e in keys:
@@ -2140,12 +2147,16 @@ def _check(text, league, rate, me=""):
     # 2026-12-10). Kept as references: the price marks (used / close / cap / bait) are read when the line is written.
     # (new rare search: the ceiling IS the first search's listings - logged once)
     fetched = [(i, l) for i, f in enumerate(found) for l in f[1]] + ([] if new_flow else [("ceiling", l) for l in ceiling])
+    ring_sockets = socketed_jewellery(it)
     out = {"_fetched": fetched, "_keys": [e["label"] for e in keys],
            # for the box: each key stat with its tier, and whether it was searched (False = left out to find enough items)
-           "stats": [(e["label"], e.get("tier"), any(e is u for u in used_keys)) for e in keys],
+           "stats": [(e["label"], e.get("tier"), any(e is u for u in used_keys)) for e in keys] +
+                    ([("%d socket%s" % (it["sockets"], "s" if it["sockets"] > 1 else ""), None, True)] if ring_sockets else []),
            "name": ("Foulborn " if it.get("foulborn") else "") + it["name"], "base": it["base"], "total": total, "listings": sorted(shown.values(), key=lambda l: l["chaos"]),
            "summary": ", ".join(e["label"] for e in used_keys) + (" (roll quality / totals within range%s)" % (", widened" if widen > 1 else "")),
-           "left_out": left_out, "ignored": [e["label"] for e in ignored], "dead": dead, "unmatched": [],
+           "left_out": left_out, "dead": dead, "unmatched": [],
+           # a socketed ring's "Has 1 Socket" is searched (every search asks for the sockets): not listed as "not searched"
+           "ignored": [e["label"] for e in ignored if not (ring_sockets and SOCKET_LINE.match(e["label"]))],
            "link": "%s/trade/search/%s/%s" % (base.BASE, urllib.parse.quote(league), sid), "level": "engine | " + "; ".join(trail),
            "searches": [(t, 0) for t in trail], "open_affixes": base.open_affixes(it), "role": role, "_text": text,
            # for craft advice (Ctrl+F): this item, its "like yours" search (plus the crafts tested) and what items like it are listed for
