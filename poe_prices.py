@@ -19,7 +19,7 @@ Each part below is the code of one former file. THIS file is the one to edit: th
 """
 import os, subprocess, sys, types
 
-VERSION = "1.0.20"
+VERSION = "1.0.21"
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 _PARTS = {}
@@ -1372,7 +1372,7 @@ def key_stats(it, mods, role):
             elif kl.startswith("added small passive skills also grant"):
                 wt = min(wt, 0.75)   # two of them missing = ~12% worse: a jewel with the same notables stays a close match
         entry = {"label": fill(m["key"], m["vals"]) + (low_tier if wt < 3 else ""), "ids": ids, "value": v, "quality": m["quality"],
-                 "range": rng, "weight": wt, "kind": "mod", "special": m["special"],
+                 "range": rng, "weight": wt, "kind": "mod", "special": m["special"], "tier": m.get("tier") if m["kind"] == "explicit" else None,
                  # a top-tier (1-2) roll of a stat that matters: a listing WITHOUT it can't be a close match, even when it was left
                  # out of the search (Cataclysm Road: T1 92.6 life regen, 1c from boots with no regen at all; Awakened: 10c)
                  "top": bool(it["rarity"] == "Rare" and m["kind"] == "explicit" and m.get("tier") and m["tier"] <= 2 and wt >= 3)}
@@ -2135,6 +2135,8 @@ def _check(text, league, rate, me=""):
     # (new rare search: the ceiling IS the first search's listings - logged once)
     fetched = [(i, l) for i, f in enumerate(found) for l in f[1]] + ([] if new_flow else [("ceiling", l) for l in ceiling])
     out = {"_fetched": fetched, "_keys": [e["label"] for e in keys],
+           # for the box: each key stat with its tier, and whether it was searched (False = left out to find enough items)
+           "stats": [(e["label"], e.get("tier"), any(e is u for u in used_keys)) for e in keys],
            "name": ("Foulborn " if it.get("foulborn") else "") + it["name"], "base": it["base"], "total": total, "listings": sorted(shown.values(), key=lambda l: l["chaos"]),
            "summary": ", ".join(e["label"] for e in used_keys) + (" (roll quality / totals within range%s)" % (", widened" if widen > 1 else "")),
            "left_out": left_out, "ignored": [e["label"] for e in ignored], "dead": dead, "unmatched": [],
@@ -2744,6 +2746,7 @@ DEFAULTS = {
 }
 
 BG, FG, DIM, GOLD, GREEN, WARN, LINE = "#161c26", "#d8dde6", "#8a94a6", "#e6c36a", "#7fd18b", "#e0a030", "#2c3647"
+CHIP_ON, CHIP_ON_FG, CHIP_OFF, CHIP_OFF_FG, TIER_BG, TIER_FG = "#1e3324", "#9fe0aa", "#3a2e16", "#e6c36a", "#e6c36a", "#1a1408"
 
 
 # ---------------------------------------------------------------- formatting (no GUI, easy to test)
@@ -2761,6 +2764,40 @@ def ago(days):
     return "%d mo ago" % (days // 30)
 
 
+# ---------------------------------------------------------------- the price chart (where the listings sit, your price marked)
+# d = items [(price, colour)], mine, rate, lo, hi, frac(p) = 0..1 on a log scale
+
+
+def _short(p, rate):
+    return "%.1f div" % (p / rate) if p >= rate else "%dc" % round(p) if p >= 1 else "%.1gc" % p
+
+
+def _xp(d, W, pad=8):
+    return lambda p: pad + d["frac"](p) * (W - 2 * pad)
+
+
+def chart_gauge(cv, W, H, d):
+    """Cheap to dear as a coloured bar with a pointer at your price, and how many listings are cheaper / dearer."""
+    x, y0, y1 = _xp(d, W), 14, 24   # pointer above the bar, the end prices under it, the cheaper / dearer line at the bottom
+    seg = 40
+    for i in range(seg):   # green (cheap) to gold to orange (dear)
+        t = i / (seg - 1)
+        a, b = ((0x7f, 0xd1, 0x8b), (0xe6, 0xc3, 0x6a)) if t < 0.5 else ((0xe6, 0xc3, 0x6a), (0xe0, 0x70, 0x40))
+        u = t * 2 if t < 0.5 else (t - 0.5) * 2
+        col = "#%02x%02x%02x" % tuple(int(a[k] + (b[k] - a[k]) * u) for k in range(3))
+        cv.create_rectangle(8 + (W - 16) * i / seg, y0, 8 + (W - 16) * (i + 1) / seg + 1, y1, outline="", fill=col)
+    if d["mine"]:
+        xm = x(d["mine"])
+        cv.create_polygon(xm, y0 - 1, xm - 6, y0 - 10, xm + 6, y0 - 10, fill=FG, outline="")
+        cheaper = len([p for p, _ in d["items"] if p < d["mine"] * 0.999])
+        dearer = len([p for p, _ in d["items"] if p > d["mine"] * 1.001])
+        cv.create_text(W / 2, H - 14, text="%d listed cheaper  ·  %d dearer" % (cheaper, dearer), fill=DIM, font=("Segoe UI", 8))
+    cv.create_text(8, y1 + 10, text=_short(d["lo"], d["rate"]), anchor="w", fill=DIM, font=("Consolas", 8))
+    cv.create_text(W - 8, y1 + 10, text=_short(d["hi"], d["rate"]), anchor="e", fill=DIM, font=("Consolas", 8))
+
+
+GAUGE_H = 74
+
 def build_content(out, rate):
     """Turn the price checker's result into what the overlay shows."""
     c = {"title": out.get("name", ""), "base": out.get("base", ""), "main": "", "main_color": FG, "label": "",
@@ -2776,6 +2813,14 @@ def build_content(out, rate):
         c["summary"] = "Matched: " + out["summary"].replace("+-", "±")
     if out.get("left_out"):
         c["left_out"] = "Left out to find enough items: " + ", ".join(clean(x) for x in out["left_out"])
+    # the key stats as chips (green = searched, gold = left out), with the tier like Awakened's badges. The chips replace the
+    # "Matched:" / "Left out" lines; a summary that says something else (e.g. "any 4 of ...") stays.
+    if out.get("stats"):
+        cut = lambda s: s if len(s) <= 40 else s[:39] + "…"
+        c["chips"] = [(cut(s), ("T%d" % t) if t else "", on) for s, t, on in out["stats"]]
+        c.pop("left_out", None)
+        if out.get("summary", "").startswith(", ".join(s for s, _, on in out["stats"] if on)):
+            c.pop("summary", None)
     skip = [clean(x) for x in out.get("ignored", [])] + ["%s (no trade stat)" % x for x in out.get("unmatched", [])]
     if skip:
         c["not_searched"] = "Not searched: " + ", ".join(skip)
@@ -2787,8 +2832,8 @@ def build_content(out, rate):
         if c.get("summary"):
             c["summary"] = c["summary"].replace("Matched:", "Searched:", 1)
         return c
-    n_used = len([l for l in out.get("listings", []) if l.get("used")])
     c["main"], c["main_color"] = fmt_price(out["suggested_chaos"], rate), GREEN
+    c["mine"] = out["suggested_chaos"]   # marked on the price chart
     if out.get("range_chaos"):   # a key stat was left out: floor (items without it) - roof (items as good or better on everything)
         short = lambda x: "%.1f div" % (x / rate) if x >= rate else "%dc" % round(x)
         c["main"] = "%s - %s" % (short(out["range_chaos"][0]), short(out["range_chaos"][1]))
@@ -2796,15 +2841,18 @@ def build_content(out, rate):
         c["main"] = "at least " + c["main"]
     total = out.get("total", 0)
     c["side"] = "%d similar listed" % total
-    c["label"] = "middle of the 3 cheapest" if n_used >= 3 else "from the %d cheapest" % n_used
+    # the line under the price: only when something is unusual (a better item caps it, only weaker ones are listed, poe.ninja).
+    # The everyday "middle of the 3 cheapest ..." is not shown - you know how it works (your call, 2026-12-11)
+    c["label"] = ""
     if out.get("at_least"):
         c["label"] = "only weaker items are listed"
     elif any(l.get("cap") for l in out.get("listings", [])):
         c["label"] = "under a better item's price"
-    if out.get("source"):  # how the price was set (poe.ninja for gems / uniques with no close copy; the engine's own wording)
-        c["label"] = out["source"]
-        if out["source"].startswith("poe.ninja"):
-            c["side"] = "%d listed on poe.ninja" % total
+    src = out.get("source") or ""
+    if src and not src.startswith(("middle of the 3 cheapest", "the cheapest of only", "judged from")):
+        c["label"] = src   # the engine's own wording for the unusual cases (capped / at least / poe.ninja / viscera rolls)
+    if src.startswith("poe.ninja"):
+        c["side"] = "%d listed on poe.ninja" % total
     # no High / Medium / Low badge or "LOW CONFIDENCE" line (your rule, 2026-12-10): the listings below already show which are
     # better, close or weaker than yours. The confidence is still worked out and logged (engine_price_log.jsonl) for testing.
     if out.get("notes"):
@@ -3048,11 +3096,13 @@ class App:
         self.pos = (x, y)
         out = {"name": "Grim Grasp", "base": "Coral Ring", "suggested_chaos": 40, "fair_chaos": 40, "total": 7, "confidence": "Medium",
                "summary": "3 of 3 mods, implicit within +-20%",
+               "stats": [("+97 to maximum Life", 1, True), ("Regenerate 22.4 Life per second", 2, True), ("Adds 4 to 7 Physical Damage to Attacks", 4, True),
+                         ("+12% increased Mana Regeneration Rate", 5, False)],
                "matched": [{"text": "+97 to maximum life", "range": "78-116"}, {"text": "Regenerate 22.4 life per second", "range": "18-26"},
                            {"text": "Adds 4 to 7 physical damage to attacks", "range": "5-6"}, {"text": "+24 to maximum life (implicit)", "range": "20-28"}],
                "ignored": ["+# to strength", "+# to accuracy rating", "+# to maximum mana"], "notes": "skipped a lowest listing of 5",
                "listings": [{"text": "5 chaos", "chaos": 5, "age_days": 1, "bait": True}, {"text": "30 chaos", "chaos": 30, "age_days": 2, "used": True},
-                            {"text": "40 chaos", "chaos": 40, "age_days": 0, "used": True}, {"text": "150 chaos", "chaos": 150, "age_days": 8, "used": True},
+                            {"text": "40 chaos", "chaos": 40, "age_days": 0, "used": True}, {"text": "250 chaos", "chaos": 250, "age_days": 8, "used": True},
                             {"text": "1 divine", "chaos": 130, "age_days": 0, "more_mods": True}], "link": "https://www.pathofexile.com/trade"}
         self.show(build_content(out, self.rate))
 
@@ -3211,23 +3261,24 @@ class App:
             tk.Label(top, text=c["main"], bg=BG, fg=c["main_color"], font=("Segoe UI", 22, "bold"), anchor="w").pack(side="left")
             if c.get("side"):
                 tk.Label(top, text=c["side"], bg=BG, fg=DIM, font=("Segoe UI", 9)).pack(side="left", padx=(10, 0), pady=(10, 0))
-            tk.Label(f, text=c["label"], bg=BG, fg=DIM, font=("Segoe UI", 9), anchor="w").pack(fill="x")
-        if c.get("strip") and len(c["strip"]) >= 2:  # where the listings sit, cheapest left (log scale)
-            W, H, pad = wrap, 30, 6
-            cv = tk.Canvas(f, width=W, height=H, bg=BG, highlightthickness=0)
-            cv.pack(fill="x", pady=(6, 0))
+            if c["label"]:
+                tk.Label(f, text=c["label"], bg=BG, fg=DIM, font=("Segoe UI", 9), anchor="w", justify="left", wraplength=wrap).pack(fill="x")
+        if c.get("strip") and len(c["strip"]) >= 2:  # cheap-to-dear gauge, your price marked
+            cv = tk.Canvas(f, width=wrap, height=GAUGE_H, bg=BG, highlightthickness=0)
+            cv.pack(fill="x", pady=(12, 10))
             prices = [p for p, _ in c["strip"]]
             lo, hi = math.log(max(min(prices), 0.5)), math.log(max(max(prices), 0.5))
-            xpos = lambda p: pad + (W - 2 * pad) * ((math.log(max(p, 0.5)) - lo) / (hi - lo) if hi > lo else 0.5)
-            cv.create_line(pad, 10, W - pad, 10, fill=LINE, width=2)
-            used = [xpos(p) for p, col in c["strip"] if col == GREEN]
-            if used:
-                cv.create_line(min(used), 10, max(used), 10, fill=GREEN, width=2)
-            for p, col in sorted(c["strip"], key=lambda s: s[1] == GREEN):  # green ticks drawn last, on top
-                x = xpos(p)
-                cv.create_line(x, 3, x, 17, fill=col, width=2)
-            cv.create_text(pad, 25, text=fmt_price(min(prices), self.rate), anchor="w", fill=DIM, font=("Consolas", 8))
-            cv.create_text(W - pad, 25, text=fmt_price(max(prices), self.rate), anchor="e", fill=DIM, font=("Consolas", 8))
+            chart = {"items": sorted(c["strip"]), "mine": c.get("mine"), "rate": self.rate, "lo": min(prices), "hi": max(prices),
+                     "frac": lambda p: min(1.0, max(0.0, (math.log(max(p, 0.5)) - lo) / (hi - lo))) if hi > lo else 0.5}
+
+            def draw(event=None, cv=cv, chart=chart):
+                cv.delete("all")
+                chart_gauge(cv, max(cv.winfo_width(), 50), GAUGE_H, chart)
+            cv.bind("<Configure>", draw)
+        chip_holder = None
+        if c.get("chips"):   # the key stats: green = searched, gold = left out; the tier in a small gold badge
+            chip_holder = tk.Frame(f, bg=BG)   # filled at the end, once the box's real width is known
+            chip_holder.pack(fill="x", pady=(2, 0))
         if c.get("summary"):
             tk.Label(f, text=c["summary"], bg=BG, fg=DIM, font=("Segoe UI", 9), anchor="w", justify="left", wraplength=wrap).pack(fill="x", pady=(4, 0))
         for text, col in c.get("tips", []):
@@ -3249,10 +3300,10 @@ class App:
             hdr.pack(fill="x")
             tk.Label(hdr, text="PRICE", bg=BG, fg=DIM, font=("Consolas", 8), width=24, anchor="w").pack(side="left")
             tk.Label(hdr, text="LISTED", bg=BG, fg=DIM, font=("Consolas", 8), anchor="w").pack(side="left")
-            for price, age, tag, pcol in c["rows"]:
+            for text, age, tag, pcol in c["rows"]:
                 r = tk.Frame(f, bg=BG)
                 r.pack(fill="x")
-                tk.Label(r, text=price, bg=BG, fg=pcol, font=("Consolas", 10), width=19, anchor="w").pack(side="left")
+                tk.Label(r, text=text, bg=BG, fg=pcol, font=("Consolas", 10), width=19, anchor="w").pack(side="left")
                 tk.Label(r, text=age, bg=BG, fg=DIM, font=("Consolas", 10), width=11, anchor="w").pack(side="left")
                 if tag:
                     tk.Label(r, text=tag, bg=BG, fg=WARN, font=("Consolas", 10), anchor="w").pack(side="left")
@@ -3266,6 +3317,8 @@ class App:
         if c.get("link"):
             tk.Button(bar, text="Open trade site", command=lambda: webbrowser.open(c["link"]), bg=LINE, fg=FG, relief="flat", padx=8).pack(side="left")
         tk.Button(bar, text="Close", command=self.close, bg=LINE, fg=FG, relief="flat", padx=8).pack(side="right")
+        if chip_holder is not None:
+            self.lay_chips(chip_holder, c["chips"], f)
         w.update_idletasks()
         sw, sh = w.winfo_screenwidth(), w.winfo_screenheight()
         ww, wh = w.winfo_reqwidth(), w.winfo_reqheight()
@@ -3277,6 +3330,34 @@ class App:
             no_activate(w)
         self.born = time.time()
         self.root.after(250, self.watch, w)
+
+    def lay_chips(self, holder, chips, f):
+        """Chips side by side, as many per line as fit in the box's width (measured: the listings make the box wider than the text)."""
+        tk = self.tk
+
+        def make_chip(parent, text, tier, on):
+            chip = tk.Frame(parent, bg=CHIP_ON if on else CHIP_OFF)
+            tk.Label(chip, text=text, bg=CHIP_ON if on else CHIP_OFF, fg=CHIP_ON_FG if on else CHIP_OFF_FG,
+                     font=("Segoe UI", 8), padx=5, pady=1).pack(side="left")
+            if tier:
+                tk.Label(chip, text=tier, bg=TIER_BG, fg=TIER_FG, font=("Segoe UI", 7, "bold"), padx=3).pack(side="left", padx=(0, 3))
+            return chip
+
+        f.update_idletasks()
+        room = f.winfo_reqwidth() - 24   # the box's inside width (12 px padding each side)
+        line, used = None, room + 1
+        for text, tier, on in chips:
+            text = text + ("" if on else " (left out)")
+            chip = make_chip(holder, text, tier, on)   # drawn once to measure it, then placed on a line where it fits
+            chip.update_idletasks()
+            width = chip.winfo_reqwidth()
+            chip.destroy()
+            if used + width > room:
+                line = tk.Frame(holder, bg=BG)
+                line.pack(fill="x", anchor="w", pady=1)
+                used = 0
+            make_chip(line, text, tier, on).pack(side="left", padx=(0, 4))
+            used += width + 4
 
     def watch(self, w):
         """Close the box after a while, or when the mouse moves well away from it."""
