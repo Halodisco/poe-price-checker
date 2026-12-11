@@ -19,7 +19,7 @@ Each part below is the code of one former file. THIS file is the one to edit: th
 """
 import os, subprocess, sys, types
 
-VERSION = "1.0.22"
+VERSION = "1.0.23"
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 _PARTS = {}
@@ -2852,8 +2852,9 @@ def build_content(out, rate):
         c["side"] = "%d listed on poe.ninja" % total
     # no High / Medium / Low badge or "LOW CONFIDENCE" line (your rule, 2026-12-10): the listings below already show which are
     # better, close or weaker than yours. The confidence is still worked out and logged (engine_price_log.jsonl) for testing.
-    # notes, without "skipped a lowest listing ..." (the listing itself says "bait, skipped"; the log keeps the note - your call, 2026-12-11)
-    notes = [n for n in (out.get("notes") or "").split("; ") if n and not n.startswith("skipped a lowest listing")]
+    # notes, without the everyday ones: "skipped a lowest listing ..." (the listing itself says "bait, skipped") and "priced as an
+    # attack / spell / minion item". The log keeps them for testing (your call, 2026-12-11)
+    notes = [n for n in (out.get("notes") or "").split("; ") if n and not n.startswith(("skipped a lowest listing", "priced as a"))]
     if notes:
         c["notes"] = "; ".join(notes)
     rows = sorted((l for l in out.get("listings", []) if l.get("chaos") is not None), key=lambda l: l["chaos"])[:10]
