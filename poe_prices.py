@@ -19,7 +19,7 @@ Each part below is the code of one former file. THIS file is the one to edit: th
 """
 import os, subprocess, sys, types
 
-VERSION = "1.0.16"
+VERSION = "1.0.17"
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 _PARTS = {}
@@ -406,7 +406,6 @@ FILLER_RE = re.compile(r"accuracy rating|maximum mana|stun and block recovery|li
 LINK_CLASSES = {"Body Armours", "Bows", "Staves", "Warstaves", "Two Hand Swords", "Two Hand Axes", "Two Hand Maces"}
 ATTACK_ONLY = {"Bows", "Claws", "One Hand Swords", "Thrusting One Hand Swords", "Two Hand Swords", "One Hand Axes", "Two Hand Axes",
                "One Hand Maces", "Two Hand Maces", "Warstaves"}   # weapons that never cast: spell mods on them are dead mods
-SPELL_RE = re.compile(r"spell|cast speed")
 # accuracy is filler, except a high flat roll on gloves and attack weapons (attack builds pay for it) (your choice, 2026-11-08)
 ACCURACY_CLASSES = {"Gloves", "Daggers"} | ATTACK_ONLY
 HIGH_ACCURACY = 250
@@ -1718,7 +1717,7 @@ def listing_it(it, li):
 
 def stat_vector(it, mods, role):
     """Every stat of an item that carries weight -> {stat: {"v": value, "w": weight}} (the key stats AND the ones set aside)."""
-    keys, ignored, _dead = key_stats(it, mods, role)
+    keys, ignored, _ = key_stats(it, mods, role)
     vec = {}
     for e in keys + [x for x in ignored if x.get("weight", 0) > 0 and x.get("kind")]:
         if e.get("dup_total"):
@@ -1965,7 +1964,6 @@ def _check(text, league, rate, me=""):
         best = next((f for f in found if len(f[1]) >= MIN_LIKE), None) or next((f for f in found if len(f[1]) >= 3), None) or max(found, key=lambda f: len(f[1]))
         total, like, sid, widen, used_keys, like_q = best
         left_out = []
-        ctotal = found[0][0]
     else:
         # ---- UNIQUES: "like yours" (each roll within its window), then twice as wide, then without the least important roll(s),
         # then without random corruption / altar implicits (Saffell's Frame: only 1 copy had them). Then the "ceiling": the
@@ -2000,9 +1998,9 @@ def _check(text, league, rate, me=""):
         # uniques: the same search again) or the price already came from the tight search with every roll
         # (tight found only 3-4: still checked against better copies - twelfth review)
         if keys and not (best is found[0] and len(best[1]) >= MIN_LIKE):
-            ctotal, ceiling, _ = run(build(it, keys, "ceiling"), league, mine, rate, fetch=10)
+            ceiling = run(build(it, keys, "ceiling"), league, mine, rate, fetch=10)[1]
         else:
-            ctotal, ceiling = total, []
+            ceiling = []
     notes, low = [], ""
     # ---- every listing fetched (all the steps + the ceiling) compared with mine on every stat: see "how close is a listing"
     close, seen_ids, mine_vec = [], set(), None
@@ -2746,9 +2744,8 @@ DEFAULTS = {
     "theme": "gilded",                # the box's look: gilded, exile, slate, parchment, contrast or terminal
 }
 
-BG, FG, DIM, GOLD, GREEN, WARN, LINE = "#12151c", "#d8dde6", "#8a94a6", "#e6c36a", "#7fd18b", "#e0a030", "#222836"
-# the look (2026-12-11, in the style of Awakened PoE Trade): a header band with gold trim like the game's tooltips, serif item name
-HEAD, TRIM, ROW2, PARCH, BAR = "#1a1f29", "#6b5a2e", "#161a23", "#c9b98a", "#4a5262"
+# markers build_content gives each line (the box draws them in the theme's own colours, see THEMES below)
+FG, DIM, GOLD, GREEN, WARN = "#d8dde6", "#8a94a6", "#e6c36a", "#7fd18b", "#e0a030"
 NAME_COLOURS = {"Rare": "#e8d36a", "Unique": "#c8803a", "Magic": "#8888ff", "Gem": "#1ba29b", "Currency": "#aa9e82"}
 CHIP_ON, CHIP_ON_FG, CHIP_OFF, CHIP_OFF_FG = "#1e3324", "#9fe0aa", "#3a2e16", "#e6c36a"
 
@@ -2795,7 +2792,7 @@ def ago(days):
 def build_content(out, rate):
     """Turn the price checker's result into what the overlay shows."""
     c = {"title": out.get("name", ""), "base": out.get("base", ""), "main": "", "main_color": FG, "label": "",
-         "fair": "", "warn": "", "notes": "", "rows": [], "link": out.get("link"), "tips": [],
+         "notes": "", "rows": [], "link": out.get("link"), "tips": [],
          "title_color": NAME_COLOURS.get(out.get("rarity"), GOLD)}
     # stat chips: green = searched, gold = left out to find enough items
     cut = lambda s: s if len(s) <= 34 else s[:33] + "…"
@@ -2807,7 +2804,7 @@ def build_content(out, rate):
     oa = out.get("open_affixes")
     if oa:
         c["tips"].append(("%d open affix%s (%d prefix, %d suffix): room to craft, try Ctrl+F" % (oa["prefix"] + oa["suffix"], "es" if oa["prefix"] + oa["suffix"] > 1 else "", oa["prefix"], oa["suffix"]), DIM))
-    # layout B (compact): price + confidence, a strip showing where the listings sit, one line on what was matched, then the listings
+    # the box: price, a chart of where the listings sit, the searched stats as chips, then the listings
     clean = lambda s: s.replace("+#% to ", "").replace("+# to ", "").replace("#% ", "").replace("# ", "").strip()
     if out.get("summary"):
         c["summary"] = "Matched: " + out["summary"].replace("+-", "±")
@@ -3216,7 +3213,7 @@ class App:
             pass
 
     def show_text(self, title, text):
-        self.show({"title": title, "base": "", "main": "", "main_color": FG, "label": "", "fair": "", "warn": "", "notes": text, "rows": [], "link": None})
+        self.show({"title": title, "base": "", "main": "", "main_color": FG, "label": "", "notes": text, "rows": [], "link": None})
 
     def show(self, c):
         tk = self.tk
@@ -3315,14 +3312,10 @@ class App:
         else:
             if c.get("summary"):
                 tk.Label(f, text=c["summary"], bg=bg, fg=dim, font=fb(9), anchor="w", justify="left", wraplength=wrap).pack(fill="x", pady=(4, 0))
-        if c.get("fair"):
-            tk.Label(f, text=c["fair"], bg=bg, fg=fg, font=fb(11), anchor="w").pack(fill="x", pady=(4, 0))
         for text, col in c.get("tips", []):
             if "Ctrl+F" in text:
                 continue   # shown in the footer
             tk.Label(f, text=text, bg=bg, fg=T["gold"] if col == WARN else dim, font=fb(9), anchor="w", justify="left", wraplength=wrap).pack(fill="x", pady=(4, 0))
-        if c.get("warn"):
-            tk.Label(f, text=c["warn"], bg=bg, fg=T["gold"], font=fb(9, "bold"), anchor="w", justify="left", wraplength=wrap).pack(fill="x", pady=(6, 0))
         if c.get("left_out") and not c.get("chips"):
             tk.Label(f, text=c["left_out"], bg=bg, fg=T["gold"], font=fb(8), anchor="w", justify="left", wraplength=wrap).pack(fill="x", pady=(4, 0))
         if c.get("not_searched"):
@@ -3442,8 +3435,8 @@ class CraftApp(ov.App):
     """Same window and hotkey handling as the price overlay, but it only shows craft advice (no price, no listings)."""
 
     def box(self, out, lines, note):
-        c = {"title": out.get("name", "") or "Craft advisor", "base": out.get("base", ""), "main": "", "main_color": ov.FG, "label": "", "fair": "",
-             "warn": "", "notes": note, "rows": [], "link": None, "advice": lines}
+        c = {"title": out.get("name", "") or "Craft advisor", "base": out.get("base", ""), "main": "", "main_color": ov.FG, "label": "",
+             "notes": note, "rows": [], "link": None, "advice": lines}
         self.cur = c
         self.show(c)
 
