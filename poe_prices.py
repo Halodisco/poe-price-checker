@@ -19,7 +19,7 @@ Each part below is the code of one former file. THIS file is the one to edit: th
 """
 import os, subprocess, sys, types
 
-VERSION = "1.0.11"
+VERSION = "1.0.12"
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 _PARTS = {}
@@ -1381,7 +1381,10 @@ def key_stats(it, mods, role):
             else:
                 wt = max(wt, 4)
         entry = {"label": fill(m["key"], m["vals"]) + (low_tier if wt < 3 else ""), "ids": ids, "value": v, "quality": m["quality"],
-                 "range": rng, "weight": wt, "kind": "mod", "special": m["special"]}
+                 "range": rng, "weight": wt, "kind": "mod", "special": m["special"],
+                 # a top-tier (1-2) roll of a stat that matters: a listing WITHOUT it can't be a close match, even when it was left
+                 # out of the search (Cataclysm Road: T1 92.6 life regen, 1c from boots with no regen at all; Awakened: 10c)
+                 "top": bool(it["rarity"] == "Rare" and m["kind"] == "explicit" and m.get("tier") and m["tier"] <= 2 and wt >= 3)}
         (keys if wt >= 3 else ignored).append(entry)
     # weapon DPS only matters to attack builds: a minion or spell wand / sceptre isn't bought for it (Storm Scratch, a minion wand:
     # "physical DPS 88" was a key that is never dropped, so only minion wands with similar physical damage were compared)
@@ -1454,7 +1457,12 @@ def key_stats(it, mods, role):
         # with no defence key at all (all defences under 50): the same 3 stats, not a 4th minor one
         limit = max(2, limit - 1)
     extra = keys[limit:]
-    keys = required + frac_k + keys[:limit] + floors   # a cluster jewel's size / type always come first and are never left out
+    # one top-tier (1-2) mod that the cut left out is searched too: otherwise the cheapest listings fetched are items WITHOUT it
+    # (Cataclysm Road: T1 92.6 life regen left out, 10 of 10 fetched boots had none, 1c; Awakened, which ticks it, 10c). It is
+    # the first stat dropped when too few match, and then the comparison still keeps listings without it out of close matches.
+    top = [e for e in extra if e.get("top")][:1]
+    extra = [e for e in extra if e not in top]
+    keys = required + frac_k + keys[:limit] + top + floors   # a cluster jewel's size / type always come first and are never left out
     ignored += [dict(e, label=e["label"] + " (less important)") for e in extra]
     return keys, ignored, dead
 
@@ -1709,8 +1717,14 @@ def stat_vector(it, mods, role):
         else:
             continue   # a cluster jewel's size / type: every search already asks for exactly mine
         old = vec.get(k)
-        vec[k] = {"v": (old["v"] or 0) + (v or 0) if old else v, "w": max(old["w"], e["weight"]) if old else e["weight"]}
+        vec[k] = {"v": (old["v"] or 0) + (v or 0) if old else v, "w": max(old["w"], e["weight"]) if old else e["weight"],
+                  "top": bool(e.get("top")) or bool(old and old.get("top"))}
     return vec
+
+
+def lacks_top(mine, theirs):
+    """True when the listing doesn't have one of my top-tier mods at all (see "top" in key_stats): not a close match."""
+    return any(s.get("top") and k not in theirs for k, s in mine.items())
 
 
 def closeness(mine, theirs):
@@ -1752,7 +1766,7 @@ def judge(pool):
     price, roof = statistics.median(est(l) for l in used), None
     # "better than mine overall" = more in total AND not clearly worse anywhere: one 40% worse and 45% better is a DIFFERENT item,
     # not a better one, and must not cap my price (review, 2026-12-10: most judged prices ended at 1c that way)
-    better = [l for l in pool if l["ratio"] >= 1 and l["worse"] <= CLOSE]
+    better = [l for l in pool if l["ratio"] >= 1 and l["worse"] <= CLOSE and not l.get("lacks_top")]
     if better:
         b = min(better, key=est)
         if est(b) <= price:
@@ -1976,10 +1990,12 @@ def _check(text, league, rate, me=""):
             if not (mine_vec and li):
                 continue
             try:
-                l["worse"], l["better"] = closeness(mine_vec, stat_vector(listing_it(it, li), listing_mods(li), role))
+                their_vec = stat_vector(listing_it(it, li), listing_mods(li), role)
+                l["worse"], l["better"] = closeness(mine_vec, their_vec)
+                l["lacks_top"] = lacks_top(mine_vec, their_vec)
             except Exception:
                 continue
-            if l["worse"] <= CLOSE and l["better"] <= CLOSE and l["id"] not in seen_ids:
+            if l["worse"] <= CLOSE and l["better"] <= CLOSE and not l["lacks_top"] and l["id"] not in seen_ids:
                 seen_ids.add(l["id"])
                 l["close"], l["step"] = True, si
                 close.append(l)
@@ -2048,7 +2064,8 @@ def _check(text, league, rate, me=""):
     # no more than CLOSE worse than mine overall cap it (how much better they are doesn't matter). Uniques are not compared stat
     # by stat (no "worse"): every ceiling listing still counts there.
     # a rare's listing whose comparison failed (no "worse") is NOT taken as good as mine; uniques are never compared, all count
-    cl = [c for c in ceiling if c.get("worse", 0 if mine_vec is None else 1) <= CLOSE]
+    # ...and not one missing a top-tier mod of mine entirely: it isn't "as good" (Cataclysm Road: 1c boots without life regen)
+    cl = [c for c in ceiling if c.get("worse", 0 if mine_vec is None else 1) <= CLOSE and not c.get("lacks_top")]
     # a capping item a bit WEAKER than mine caps at its price raised for that (18% weaker at 10c caps at ~12c); a better one caps
     # at its own price (mine is worth at most that)
     cap_at = lambda c: c["chaos"] / min(1.0, max(0.5, 1 - c["worse"] + c["better"])) if "worse" in c else c["chaos"]
