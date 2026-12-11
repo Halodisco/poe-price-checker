@@ -19,7 +19,7 @@ Each part below is the code of one former file. THIS file is the one to edit: th
 """
 import os, subprocess, sys, types
 
-VERSION = "1.0.14"
+VERSION = "1.0.15"
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 _PARTS = {}
@@ -206,7 +206,7 @@ def _call(method, path, body=None):
         except urllib.error.HTTPError as e:
             _rl_update(kind, e.headers or {}, sent)
             if e.code == 429:
-                wait_s = int(e.headers.get("Retry-After", "5")) + 1
+                wait_s = int((e.headers or {}).get("Retry-After", "5")) + 1
                 if wait_s > 20:  # don't hang the page: tell the user instead
                     raise RuntimeError("Trade site rate limit hit - wait about %d seconds, then try again" % wait_s)
                 time.sleep(wait_s)
@@ -220,6 +220,17 @@ def _call(method, path, body=None):
         except (OSError, http.client.HTTPException) as e:
             # dropped connection / TLS hiccup / timeout (2026-11: 5 checks failed on "SSL: UNEXPECTED_EOF" or "handshake timed
             # out", each fine when pasted again): try once more before giving up
+            # The request may have reached the site before the connection dropped: count it in the shared record, as the site
+            # does (eleventh review, 2026-12-11: retries were counted once by us and twice by the site - how lockouts start).
+            try:
+                _rl.setdefault(kind, {"rules": [], "times": []}).setdefault("times", []).append(sent)
+                _rl_save()
+            except Exception:
+                pass
+            # a search that timed out AFTER it was sent may have been run by the site: don't send it again (only a failed
+            # connection - nothing sent - is retried for searches)
+            if method == "POST" and not isinstance(e, urllib.error.URLError):
+                raise RuntimeError("The trade site did not answer in time - wait a moment, then try again")
             if net_retry:
                 raise RuntimeError("Could not reach the trade site (%s) - check your connection and try again" % (getattr(e, "reason", None) or e))
             net_retry = True
@@ -676,7 +687,7 @@ CRAFT_WISHLIST = {
 CRAFT_LABEL = {'+# to maximum life': '+ Life', '+#% to chaos resistance': '+ Chaos res', '+#% to fire resistance': '+ Fire res', '+#% to cold resistance': '+ Cold res', '+#% to lightning resistance': '+ Lightning res', '+# to maximum energy shield': '+ Energy shield', '+# to all attributes': '+ All attributes', 'adds # to # physical damage': '+ Added phys damage', 'adds # to # fire damage': '+ Added fire damage', 'adds # to # cold damage': '+ Added cold damage', 'adds # to # lightning damage': '+ Added lightning damage', '#% increased attack speed': '+ Attack speed', '#% increased critical strike chance': '+ Crit chance', '#% increased critical strike chance for spells': '+ Spell crit chance', '#% increased spell damage': '+ Spell damage'}
 CRAFT_GROUP = {"Gloves": "armour", "Boots": "armour", "Helmets": "armour", "Body Armours": "armour", "Shields": "armour",
                "Rings": "jewellery", "Amulets": "jewellery", "Belts": "jewellery"}
-MAX_CRAFT_SEARCHES = 9
+MAX_CRAFT_SEARCHES = 5   # was 9: with the price check first, Ctrl+F went over your ~8 searches / 5 min (eleventh review, 2026-12-11)
 
 
 CASTER_DEFAULT = {"Staves", "Sceptres", "Rune Daggers"}      # these are normally played with spells
@@ -864,13 +875,15 @@ _PARTS['poe_price_engine'] = r'''#!/usr/bin/env python3
   1. Understand the item: every trade id of a mod, the TIER and ROLL QUALITY of each roll (from the advanced copy, Ctrl+Alt+C),
      TOTALS where buyers think in totals (life, elemental / chaos resistance, spell damage, attack / cast speed, gem levels, DPS,
      armour / evasion / ES), and the item's BUILD TYPE (attack, caster, minion) so mods that don't matter to its buyer are ignored.
-  2. Price it like a player: the item's few KEY STATS (weighted per item type), then two searches:
-       like yours  - items close to yours on the key stats              -> the typical price (middle of the 3 cheapest)
-       ceiling     - the cheapest items AT LEAST as good on ALL the key stats -> nobody pays more than the 2nd cheapest of these
-     price = typical, capped by the ceiling. Low confidence (with the reason) when there are few comparables, when key stats had to be
-     left out to find any (the price then comes from worse items), or when the ceiling and the typical price are far apart.
-     Also used, at no extra search: the TIER of each roll (top tiers weigh more as key stats, low tiers are set aside), the AGE of
-     the listings (all a week old and unsold -> go under the cheapest), and poe.ninja's price as a second opinion on uniques.
+  2. Price it like a player. RARES (since 1.0.14): up to 6 KEY STATS (weighted per item type, by tier), searched the way
+     Awakened PoE Trade ticks them - each at least ~85% of mine, no maximum (1 search); too few found: "any K-1 of them", then
+     "any K-2" (1 search each). Every listing fetched is compared with mine on EVERY weighted stat (worse / better share):
+       close matches (within 20% both ways, not missing an important stat) -> middle of the 3 cheapest, each adjusted
+       clearly better items                                                 -> cap: mine is worth at most their price
+       none close                                                           -> a judgement from the nearest; only weaker
+                                                                               items listed -> "at least X" (or X - Y)
+     UNIQUES: each roll within a window (tight, wider, one / two rolls fewer, at most 3 searches), then a ceiling search.
+     Instant buyout only; listing age plays no part (prices from stats only). poe.ninja is a second opinion on uniques.
   3. Show the reasoning (key stats, what was ignored and why, the listings the price came from).
   4. Testing built in: every check is logged (engine_price_log.jsonl) and its search is put on a watch list. `track` re-runs watched
      searches later and records listings that disappeared (most were bought) in engine_sales.jsonl; `eval` scores past prices
@@ -1788,8 +1801,12 @@ def judge(pool):
     if weak and not [l for l in full if l["ratio"] < 1 + CLOSE]:
         lows = sorted(weak, key=lambda l: l["chaos"])[:3]
         better = sorted([l for l in full if l["worse"] <= CLOSE], key=lambda l: l["chaos"])
-        return {"price": statistics.median(l["chaos"] for l in lows), "used": lows, "near": lows, "roof": None,
-                "floor": True, "hi": better[0] if better else None}
+        floor = statistics.median(l["chaos"] for l in lows)
+        if better and better[0]["chaos"] < floor:
+            # a clearly better item listed for LESS than the weaker ones: mine is worth at most that - "at least 50c" next to
+            # "a better one for 20c" contradicted itself (eleventh review, 2026-12-11)
+            return {"price": better[0]["chaos"], "used": [better[0]], "near": lows, "roof": better[0]}
+        return {"price": floor, "used": lows, "near": lows, "roof": None, "floor": True, "hi": better[0] if better else None}
     pool = full or pool
     est = lambda l: l["chaos"] / min(2.0, max(0.5, l["ratio"]))
     ok = [l for l in pool if 0.5 <= l["ratio"] <= 2] or pool
@@ -1840,8 +1857,7 @@ def _run(q, league, me, rate, fetch=10, enough=None):
             out.append({"id": r.get("id"), "text": "%g %s" % (lst["price"]["amount"], lst["price"]["currency"]), "chaos": c,
                         "age_days": (now - datetime.fromisoformat(lst["indexed"].replace("Z", "+00:00"))).days,
                         "instant": "fee" in lst, "item": listing_item(r.get("item") or {}),
-                        "seller": (lst.get("account") or {}).get("name", "").lower(),
-                        "pseudo": (r.get("item") or {}).get("pseudoMods")})
+                        "seller": (lst.get("account") or {}).get("name", "").lower()})
     out.sort(key=lambda l: l["chaos"])
     return res.get("total", 0), out, res.get("id", "")
 
@@ -1937,7 +1953,13 @@ def _check(text, league, rate, me=""):
         if plain and len(plain) < len(keys):
             steps.append((2.0, plain))
         found, trail, partial, mod_keys = [], [], {}, []
-        for widen, ks in steps:
+        for idx, (widen, ks) in enumerate(steps):
+            # at most 3 searches here (+ the ceiling): a unique with 4+ rolls and a corruption implicit could cost 6 (eleventh
+            # review, 2026-12-11). Tight found nothing: "wider, same rolls" rarely finds any - go straight to one roll fewer.
+            if len(found) >= 3:
+                break
+            if idx == 1 and found[0][0] == 0 and len(steps) > 2:
+                continue
             q = build(it, ks, "like", widen)
             total, listings, sid = run(q, league, mine, rate, fetch=20, enough=10)
             trail.append("%d key stats%s: %d" % (len(ks), ", wider" if widen > 1 else "", total))
@@ -1947,7 +1969,12 @@ def _check(text, league, rate, me=""):
         best = next((f for f in found if len(f[1]) >= MIN_LIKE), None) or next((f for f in found if len(f[1]) >= 3), None) or max(found, key=lambda f: len(f[1]))
         total, like, sid, widen, used_keys, like_q = best
         left_out = [e["label"] for e in keys if e not in used_keys]
-        ctotal, ceiling, _ = run(build(it, keys, "ceiling"), league, mine, rate, fetch=10)
+        # the ceiling (copies at least as good on every roll) - not needed when there are no rolls to compare (fixed-line
+        # uniques: the same search again) or the price already came from the tight search with every roll
+        if keys and best is not found[0]:
+            ctotal, ceiling, _ = run(build(it, keys, "ceiling"), league, mine, rate, fetch=10)
+        else:
+            ctotal, ceiling = total, []
     notes, low = [], ""
     # ---- every listing fetched (all the steps + the ceiling) compared with mine on every stat: see "how close is a listing"
     close, seen_ids, mine_vec = [], set(), None
@@ -2055,10 +2082,9 @@ def _check(text, league, rate, me=""):
             source = "at least %s: nothing listed has all your important stats - items missing one of them go for %s" % (
                 fmt(price, rate), fmt(price, rate))
             for l in use:
-                l["used"] = True
-                l.update(why="missing one of your important stats")
+                l.update(used=True, note="missing one of your important stats")
             if judged["hi"]:
-                judged["hi"].update(cap=True, more_mods=True, why="better than yours overall")
+                judged["hi"].update(cap=True, more_mods=True, note="better than yours: the most yours is worth")
                 use = use + [judged["hi"]]
         elif judged["roof"]:
             r = judged["roof"]
@@ -2108,12 +2134,16 @@ def _check(text, league, rate, me=""):
                 " ".join(state), it["class"].lower())
         return base.add_ninja(out, it, league, rate)
     n = len(use)
-    out["suggested_chaos"] = out["fair_chaos"] = base.tidy(price, rate, down=bool((ceil is not None and price == ceil) or (judged and judged["roof"])))
+    out["suggested_chaos"] = out["fair_chaos"] = base.tidy(price, rate, down=bool((ceil is not None and price == ceil) or (judged and (judged["roof"] or judged.get("floor")))))
     out["source"] = source
     out["cheapest_chaos"] = like[0]["chaos"] if like else None
     # Low confidence, each with its reason: few comparables; key stats left out (the comparables are then WORSE items, so the price
     # is a lower bound); the ceiling far under the typical price (Miracle Scratch: typical 20c, capped to 1c, was shown as High)
     reasons = []
+    if new_flow and not mine_vec:
+        # nothing weighted on the item (only filler) or the comparison failed: the price is just the cheapest of its kind
+        # (eleventh review, 2026-12-11: such a check came out High)
+        reasons.append("nothing on this item to compare stat by stat: the price is what the cheapest items of its kind are listed for")
     if n < 3:
         lo = min([l["chaos"] for l in like] + ([ceil] if ceil else []))
         hi = max([l["chaos"] for l in like] + [price])
@@ -2191,6 +2221,7 @@ def fmt(c, rate):
     return "%g div" % round(c / rate, 2) if c >= rate else "%gc" % round(c)
 
 
+_exchange_cache = {}   # (league, type) -> (time, poe.ninja exchange overview)
 EXCHANGE_TYPES = ("Currency", "Fragment", "DivinationCard", "Essence", "Fossil", "Resonator", "Scarab", "Oil", "DeliriumOrb", "Omen", "Tattoo", "Artifact")
 
 
@@ -2204,13 +2235,20 @@ def exchange_price(text, league, rate):
     out = {"name": name, "base": "stack of %d" % stack, "listings": [], "total": 0, "summary": "poe.ninja exchange price", "level": "poe.ninja",
            "ignored": [], "unmatched": [], "dead": [], "left_out": [], "_text": text}
     for typ in EXCHANGE_TYPES:
-        try:
-            req = urllib.request.Request("https://poe.ninja/poe1/api/economy/exchange/current/overview?league=%s&type=%s" % (urllib.parse.quote(league), typ),
-                                         headers={"User-Agent": base.UA, "Accept": "application/json"})
-            with urllib.request.urlopen(req, timeout=15) as r:
-                d = json.load(r)
-        except Exception:
-            continue
+        # kept 30 minutes per league and type, as ninja_lines does: a currency check made up to 12 requests every time
+        # (eleventh review, 2026-12-11)
+        hit = _exchange_cache.get((league, typ))
+        if hit and time.time() - hit[0] < 1800:
+            d = hit[1]
+        else:
+            try:
+                req = urllib.request.Request("https://poe.ninja/poe1/api/economy/exchange/current/overview?league=%s&type=%s" % (urllib.parse.quote(league), typ),
+                                             headers={"User-Agent": base.UA, "Accept": "application/json"})
+                with urllib.request.urlopen(req, timeout=15) as r:
+                    d = json.load(r)
+            except Exception:
+                continue
+            _exchange_cache[(league, typ)] = (time.time(), d)
         item = next((x for x in d.get("items", []) if x.get("name") == name), None)
         if not item:
             continue
@@ -2548,7 +2586,7 @@ def _watch_add(entry):
 
 
 # ------------------------------------------------------------------------------------------------------------- 5. testing
-def track(max_searches=8, pause=20):
+def track(max_searches=8, pause=40):   # 40 s: 8 searches over ~5 min, not 2.5 (your ~8 / 5 min limit)
     """Re-run watched searches (oldest first, checked 1-14 days ago, each at most once a day). Listings seen before that are gone now
     were most likely bought: recorded with their price in engine_sales.jsonl. Paced; stops on any rate-limit message."""
     if not os.path.exists(WATCH_PATH):
@@ -2728,8 +2766,10 @@ def build_content(out, rate):
     total = out.get("total", 0)
     c["side"] = "%d similar listed" % total
     c["label"] = "middle of the 3 cheapest" if n_used >= 3 else "from the %d cheapest" % n_used
-    if any(l.get("cap") for l in out.get("listings", [])):
-        c["label"] = "%d%% under a better item's price" % (out.get("cap_discount") or 15)
+    if out.get("at_least"):
+        c["label"] = "only weaker items are listed"
+    elif any(l.get("cap") for l in out.get("listings", [])):
+        c["label"] = "under a better item's price"
     if out.get("source"):  # how the price was set (poe.ninja for gems / uniques with no close copy; the engine's own wording)
         c["label"] = out["source"]
         if out["source"].startswith("poe.ninja"):
@@ -2743,9 +2783,9 @@ def build_content(out, rate):
     c["strip"] = [(l["chaos"], GOLD if l.get("cap") else GREEN if l.get("used") else (WARN if (l.get("more_mods") or l.get("bait")) else DIM)) for l in rows]
     tag = lambda l: (l["note"] if l.get("note") else "bait, skipped" if l.get("bait") else "better (%s), price set under it" % l.get("why", "more mods") if l.get("cap")
                      else "better: %s" % (l.get("why") or "more mods") if l.get("more_mods")
-                     else ("close match" + ("" if l.get("instant", True) else ", in person")) if l.get("close")
+                     else "close match" if l.get("close")
                      else "about %d%% weaker than yours" % l["weaker"] if l.get("weaker")
-                     else "" if l.get("instant", True) else "in person")
+                     else "")   # (every search is instant buyout: no "in person" listings any more)
     # (price, age, tag, price colour): green = the 3 the price comes from; the tag says why a listing is different from mine
     c["rows"] = [(l["shown"] if l.get("shown") else fmt_price(l["chaos"], rate), ago(l.get("age_days", 0)), tag(l),
                   GOLD if l.get("cap") else GREEN if l.get("used") else (DIM if l.get("bait") else FG)) for l in rows]
