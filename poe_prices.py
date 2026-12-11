@@ -19,7 +19,7 @@ Each part below is the code of one former file. THIS file is the one to edit: th
 """
 import os, subprocess, sys, types
 
-VERSION = "1.0.26"
+VERSION = "1.0.27"
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 _PARTS = {}
@@ -109,13 +109,30 @@ def _rl_load():
             pass
 
 
+def swap_in(tmp, path):
+    """Swap a written temporary file in. Retried: on Windows the swap fails while the price check and the craft check (two
+    processes) have the file open at the same moment - the save was then lost and the .tmp left behind (bug hunt, 2026-12-11)."""
+    for i in range(4):
+        try:
+            os.replace(tmp, path)
+            return
+        except OSError:
+            if i == 3:
+                try:
+                    os.remove(tmp)
+                except OSError:
+                    pass
+                raise
+            time.sleep(0.05)
+
+
 def _rl_save():
     try:
         tmp = "%s.%d.tmp" % (RL_PATH, os.getpid())
         with open(tmp, "w", encoding="utf-8") as f:
             json.dump({k: {"rules": st.get("rules", []), "times": st.get("times", []), "extra": st.get("extra", []),
                            "extra_at": st.get("extra_at", 0), "blocked_until": st.get("blocked_until", 0)} for k, st in _rl.items()}, f)
-        os.replace(tmp, RL_PATH)
+        swap_in(tmp, RL_PATH)
     except Exception:
         pass  # never break a request over the bookkeeping
 
@@ -632,9 +649,6 @@ def tidy(c, rate, down=False):
     return max(1, near(c))
 
 
-OUTLIER = 0.6     # a lowest listing under 60% of the next one is treated as a bait / mispriced listing
-
-
 def open_affixes(it):
     """Free prefix / suffix slots of a rare that can still be crafted on (needs the advanced copy, Ctrl+Alt+C)."""
     if it["rarity"] != "Rare" or it.get("corrupted") or not it.get("headers") or not craft_group(it["class"]):
@@ -729,7 +743,7 @@ def craft_group(cls):
 
 
 def price_query(q, league, rate, me, fetch=10):
-    """One search + one fetch: the cheapest comparable listings (not yours), bait listing skipped."""
+    """One search + one fetch: the cheapest comparable listings (not yours)."""
     res = call("POST", "/api/trade/search/" + urllib.parse.quote(league), {"query": q, "sort": {"price": "asc"}})
     out = {"total": res.get("total", 0), "fair": None, "low": None, "n": 0,
            "link": "%s/trade/search/%s/%s" % (BASE, urllib.parse.quote(league), res.get("id", ""))}
@@ -746,9 +760,7 @@ def price_query(q, league, rate, me, fetch=10):
         c = to_chaos(lst["price"], rate)
         if c is not None:
             prices.append(c)
-    prices.sort()
-    if len(prices) >= 3 and prices[0] < OUTLIER * prices[1]:
-        prices = prices[1:]
+    prices.sort()   # (no cheapest skipped as bait: instant buyout listings are real sales - your call, 2026-12-11)
     out["n"] = len(prices)
     if len(prices) >= 2:
         out["low"] = tidy(prices[0], rate)
@@ -938,8 +950,7 @@ LOG_PATH = os.path.join(HERE, "engine_price_log.jsonl")      # own log: the sche
 WATCH_PATH = os.path.join(HERE, "engine_watch.json")
 SALES_PATH = os.path.join(HERE, "engine_sales.jsonl")
 MIN_LIKE = 5           # widen the "like yours" search until at least this many are listed
-OUTLIER = 0.6          # bait / mispriced: the cheapest under 60% of the next one is skipped (as in the old checker) ...
-BAIT_GAP = 5           # ... and at least 5c cheaper than it
+BAIT_GAP = 5           # two prices this many chaos apart (and far apart in share) really disagree
 NINJA_GAP = 3          # uniques: more than this many times away from poe.ninja's price lowers the confidence one step
 RARE_KEYS = 6          # key stats per rare in the search (eighth review, 2026-12-11)
 LIFE_FROM_STR = True   # the trade site's "total maximum Life" counts Strength / 2 (checked live 2026-11-08: +55 life +35 str matched 60+)
@@ -1586,7 +1597,7 @@ def drop_least(keys, n):
     return out
 
 
-SOCKET_LINE = re.compile(r"Has \d+ Sockets?$")
+SOCKET_LINE = re.compile(r"Has (\d+|#) Sockets?\b")   # also "Has # Socket (no trade stat)" / "(less important)" labels
 
 
 def socketed_jewellery(it):
@@ -1875,7 +1886,7 @@ def _searches_save():
         tmp = "%s.%d.tmp" % (SEARCH_CACHE_PATH, os.getpid())
         with open(tmp, "w", encoding="utf-8") as f:
             json.dump({k: [t, list(v)] for k, (t, v) in _searches.items() if time.time() - t < SEARCH_TTL}, f)
-        os.replace(tmp, SEARCH_CACHE_PATH)
+        base.swap_in(tmp, SEARCH_CACHE_PATH)
     except Exception:
         pass
 
@@ -2050,13 +2061,15 @@ def _check(text, league, rate, me=""):
     # as good as mine: a rare listing no more than GOOD worse than mine overall (better by any amount) and not missing a
     # top-tier stat of mine, from every search. The cheapest of them is the price: a buyer takes it before mine (your call,
     # 2026-12-11: Apocalypse Turn showed 3c - a median capped at the 2nd better item - while a better ring was listed at 1c)
-    good = []
+    good, gstep = [], {}   # gstep: listing id -> the search step it was first found in
     if new_flow and mine_vec:
         gp = {}
-        for group in [f[1] for f in found] + [ceiling]:
+        for si, group in [(i, f[1]) for i, f in enumerate(found)] + [(None, ceiling)]:
             for l in group:
-                if "worse" in l and l["worse"] <= GOOD and not l.get("lacks_top"):
-                    gp.setdefault(l["id"], l)
+                if "worse" in l and l["worse"] <= GOOD and not l.get("lacks_top") and l["id"] not in gp:
+                    gp[l["id"]] = l
+                    if si is not None:
+                        gstep[l["id"]] = si
         good = sorted(gp.values(), key=lambda l: l["chaos"])
     judged = None
     if not by_close and mine_vec and not good:
@@ -2068,14 +2081,9 @@ def _check(text, league, rate, me=""):
         judged = judge(list(pool.values())) if pool else None
     # every listing counts, also several from one seller: copies a buyer can take at that price ARE the market (tried counting each
     # seller once, as Awakened PoE Trade groups them for display: three real 8c copies then made the price 15c, above them)
+    # no listing is skipped as "bait", however cheap: every search is instant buyout, so its price is a real sale anyone can make
+    # (your call, 2026-12-11; the skip let a "skipped" 1c copy still cap the price, and hid real 1c items)
     use = list(like)
-    # bait: much cheaper than the next one in share AND in chaos (2c next to 4c is just a cheap item, not bait: Kraken Scar).
-    # Listing age no longer plays a part (your rule: prices from stats only); searches are instant buyout only, so a lowest
-    # listing is a price anyone can buy at - only a big outlier is skipped.
-    if (len(use) >= 3 and use[0]["chaos"] < OUTLIER * use[1]["chaos"] and use[1]["chaos"] - use[0]["chaos"] >= BAIT_GAP):
-        use[0]["bait"] = True
-        notes.append("skipped a lowest listing of %g (much cheaper than the rest)" % round(use[0]["chaos"]))
-        use = use[1:]
     # each close match's price adjusted for being a bit worse / better than mine (your rule, 2026-12-10: no price from weaker
     # items): a match 15% weaker listed at 50c counts as ~59c, one 10% better at 50c as ~45c. Close matches differ by at most
     # CLOSE (20%) either way, so the adjustment is small. Uniques / no comparison: the listed price.
@@ -2106,10 +2114,9 @@ def _check(text, league, rate, me=""):
     # ...and not one missing a top-tier mod of mine entirely: it isn't "as good" (Cataclysm Road: 1c boots without life regen)
     cl = [c for c in ceiling if c.get("worse", 0 if mine_vec is None else 1) <= CLOSE and not c.get("lacks_top")]
     if new_flow:
-        # the ceiling is the search's own listings: the close matches already set the price (and a bait one was skipped on
-        # purpose), so only items clearly BETTER than mine cap it (ninth review, 2026-12-11: the cap undid the bait rule and
-        # pulled prices to the 2nd cheapest)
-        cl = [c for c in cl if not c.get("close") and not c.get("bait")] if mine_vec else []   # no comparison: no cap
+        # the ceiling is the search's own listings: the close matches already set the price, so only items clearly BETTER than
+        # mine cap it (ninth review, 2026-12-11)
+        cl = [c for c in cl if not c.get("close")] if mine_vec else []   # no comparison: no cap
     # a capping item a bit WEAKER than mine caps at its price raised for that (18% weaker at 10c caps at ~12c); a better one caps
     # at its own price (mine is worth at most that)
     cap_at = lambda c: c["chaos"] / min(1.0, max(0.5, 1 - c["worse"] + c["better"])) if "worse" in c else c["chaos"]
@@ -2126,23 +2133,41 @@ def _check(text, league, rate, me=""):
     if good:
         # the price: the cheapest listing as good as mine, as listed (mine is worth at most that). Not skipped however cheap:
         # every search is instant buyout, so it is a real sale anyone can make (your call, 2026-12-11)
+        # (raw_typical stays the middle of the 3 cheapest like yours, as listed: craft advice compares it with the middle of 3
+        # crafted items - one cheapest listing against a middle of 3 showed a gain for nearly every craft; bug hunt, 2026-12-11)
         for l in like + ceiling + good:
-            for k in ("used", "bait", "cap", "more_mods", "why"):
+            for k in ("used", "cap", "more_mods", "why"):
                 l.pop(k, None)
-        notes = [n for n in notes if not n.startswith("skipped a lowest listing")]
-        g = list(good)
-        use, capped, ceil = g, False, None
-        price = typical = raw_typical = g[0]["chaos"]
+        use, capped, ceil = list(good), False, None
+        price = typical = good[0]["chaos"]
         source = "the cheapest listed as good as yours or better"
-        g[0].update(used=True, match=True, note="as good as yours or better: sets the price")
-        for l in g[1:]:
+        good[0].update(used=True, match=True, note="as good as yours or better: sets the price")
+        for l in good[1:]:
             l["note"] = "as good as yours or better"
+        # ...but never above a clearly better item listed for less: one a bit under mine on a stat or two (up to CLOSE) but far
+        # better overall is not "as good" by GOOD, yet a buyer takes it first (bug hunt, 2026-12-11: Ancient Leer 5c, with four
+        # such listed at 1-3c)
+        if cl and cap_at(cl[0]) < price:
+            price = typical = ceil = cap_at(cl[0])
+            capped = True
+            source = "capped: %d about as good or better are listed for %s or less" % (len([c for c in cl if cap_at(c) <= ceil]), fmt(ceil, rate))
+            for l in good:
+                l.pop("used", None)
+            for c in cl:
+                if cap_at(c) <= ceil:
+                    c.pop("note", None)
+                    c.update(cap=True, more_mods=True, why="about as good or better on the key stats")
         left_out = []   # compared on every stat, so nothing left out made the price
-        like = sorted({l["id"]: l for l in like + good}.values(), key=lambda l: l["chaos"])
+        like = sorted({l["id"]: l for l in like + good + [c for c in cl if c.get("cap")]}.values(), key=lambda l: l["chaos"])
+        # `track` watches the as-good listings, in the search most of them came from (was the weaker ones of the price search)
+        at = [gstep[l["id"]] for l in good if l["id"] in gstep]
+        if at:
+            si = max(set(at), key=at.count)
+            watch_q, watch_seen = found[si][5], [l for l in good if gstep.get(l["id"]) == si]
     if judged:
         # the judged price replaces the one worked out above (which took the cheapest of the loosest search)
         for l in like + ceiling:
-            for k in ("used", "bait", "cap", "more_mods", "why"):
+            for k in ("used", "cap", "more_mods", "why"):
                 l.pop(k, None)
         use, price, typical, capped, ceil = judged["used"], judged["price"], judged["price"], False, None
         raw_typical = typical
@@ -2174,7 +2199,7 @@ def _check(text, league, rate, me=""):
         if c.get("cap") and c["id"] not in shown:
             shown[c["id"]] = c
     # for the log: every listing looked at, so pricing changes can be replayed on past checks without trade searches (review,
-    # 2026-12-10). Kept as references: the price marks (used / close / cap / bait) are read when the line is written.
+    # 2026-12-10). Kept as references: the price marks (used / close / cap / match) are read when the line is written.
     # (new rare search: the ceiling IS the first search's listings - logged once)
     fetched = [(i, l) for i, f in enumerate(found) for l in f[1]] + ([] if new_flow else [("ceiling", l) for l in ceiling])
     ring_sockets = socketed_jewellery(it)
@@ -2202,7 +2227,9 @@ def _check(text, league, rate, me=""):
            "_watch": {"query": watch_q, "seen": [{"id": l["id"], "chaos": l["chaos"]} for l in watch_seen[:10] if l.get("instant", True)]}}
     if by_close:
         out["close"] = True
-        out["summary"] = "%d listed close to yours on every stat that matters (rolls within about 10%%, nothing important extra or missing)" % len(like)
+        out["summary"] = "%d listed close to yours on every stat that matters (rolls within about 10%%, nothing important extra or missing)" % len(close)
+    if good:
+        out["summary"] = "%d listed as good as yours or better, compared on every stat" % len(good)
     if price is None:
         out["suggested_chaos"] = None
         state = [w for w, f in (("fractured", "fractured"), ("synthesised", "synthesised"), ("mirrored", "mirrored"), ("split", "split")) if it.get(f)]
@@ -2223,8 +2250,10 @@ def _check(text, league, rate, me=""):
         # (eleventh review, 2026-12-11: such a check came out High)
         reasons.append("nothing on this item to compare stat by stat: the price is what the cheapest items of its kind are listed for")
     if n < 3:
-        lo = min([l["chaos"] for l in like] + ([ceil] if ceil else []))
-        hi = max([l["chaos"] for l in like] + [price])
+        # (as-good pricing: the range is the as-good listings' own, not the weaker items' around them)
+        pool = [l["chaos"] for l in (good or like)]
+        lo = min(pool + [price] + ([ceil] if ceil else []))
+        hi = max(pool + [price])
         reasons.append("only %d comparable listing%s: somewhere between %s and %s" % (n, "" if n == 1 else "s", fmt(lo, rate), fmt(hi, rate)))
     if left_out:
         # the price comes from WORSE items (a floor). The ceiling search has every key stat, as good as mine or better: when it found
@@ -2240,7 +2269,7 @@ def _check(text, league, rate, me=""):
                                fmt(top, rate)))
         else:
             reasons.append("no close match with every key stat: priced from items WITHOUT %s, so yours is probably worth more" % ", ".join(left_out))
-    if capped and typical is not None and typical > DISAGREE * price and typical - price >= BAIT_GAP:
+    if capped and not good and typical is not None and typical > DISAGREE * price and typical - price >= BAIT_GAP:
         reasons.append("%s listed at %s, but %d about as good or better are listed for %s or less" % (
             "the one close match is" if n == 1 else "items like yours are", fmt(raw_typical, rate), len([c for c in cl if cap_at(c) <= ceil]), fmt(ceil, rate)))
     if judged:
@@ -2258,7 +2287,7 @@ def _check(text, league, rate, me=""):
             reasons = ["only items missing one of your important stats are listed (from %s), so yours is worth at least that%s" % (
                 fmt(out["suggested_chaos"], rate),
                 "; a better one is listed for %s, so at most that" % fmt(hi["chaos"], rate) if hi else "; nothing as good or better is listed")]
-    elif id(like_q) in partial and not by_close:
+    elif id(like_q) in partial and not by_close and not good:   # (an as-good listing was compared on every stat)
         out["summary"] = "any %d of: %s" % (partial[id(like_q)], ", ".join(e["label"] for e in mod_keys))
         reasons.append("nothing listed has all your key stats: priced from items with %d of the %d, so yours may be worth more" % (
             partial[id(like_q)], len(mod_keys)))
@@ -2599,8 +2628,8 @@ def _compact(fetched):
         r = {"i": str(l.get("id", ""))[:10], "s": step, "c": round(l["chaos"], 2), "a": l.get("age_days")}
         if "worse" in l:
             r["w"], r["b"] = round(l["worse"], 2), round(l["better"], 2)
-        # u used, m close match, x capped it, t bait, g as good as mine (sets the price), v lacks a top-tier stat of mine
-        f = "".join(c for k, c in (("used", "u"), ("close", "m"), ("cap", "x"), ("bait", "t"), ("match", "g"), ("lacks_top", "v")) if l.get(k))
+        # u used, m close match, x capped it, g as good as mine (sets the price), v lacks a top-tier stat of mine (old lines: t bait)
+        f = "".join(c for k, c in (("used", "u"), ("close", "m"), ("cap", "x"), ("match", "g"), ("lacks_top", "v")) if l.get(k))
         if f:
             r["f"] = f
         rows.append(r)
@@ -2654,7 +2683,7 @@ def _write_json(path, data):
     tmp = "%s.%d.tmp" % (path, os.getpid())
     with open(tmp, "w", encoding="utf-8") as f:
         json.dump(data, f)
-    os.replace(tmp, path)
+    base.swap_in(tmp, path)
 
 
 def _watch_add(entry):
@@ -2900,22 +2929,26 @@ def build_content(out, rate):
         c["side"] = "%d listed on poe.ninja" % total
     # no High / Medium / Low badge or "LOW CONFIDENCE" line (your rule, 2026-12-10): the listings below already show which are
     # better, close or weaker than yours. The confidence is still worked out and logged (engine_price_log.jsonl) for testing.
-    # notes, without the everyday ones: "skipped a lowest listing ..." (the listing itself says "bait, skipped") and "priced as an
-    # attack / spell / minion item". The log keeps them for testing (your call, 2026-12-11)
-    notes = [n for n in (out.get("notes") or "").split("; ") if n and not n.startswith(("skipped a lowest listing", "priced as a"))]
+    # notes, without the everyday "priced as an attack / spell / minion item". The log keeps it for testing (your call, 2026-12-11)
+    notes = [n for n in (out.get("notes") or "").split("; ") if n and not n.startswith("priced as a")]
     if notes:
         c["notes"] = "; ".join(notes)
-    rows = sorted((l for l in out.get("listings", []) if l.get("chaos") is not None), key=lambda l: l["chaos"])[:10]
+    # the 10 cheapest, plus always the ones the price comes from or is capped by (10 cheaper weaker items pushed the as-good
+    # listing that set the price out of the box: bug hunt, 2026-12-11)
+    priced = [l for l in out.get("listings", []) if l.get("chaos") is not None]
+    rows = sorted(priced, key=lambda l: l["chaos"])[:10]
+    rows = sorted(rows + [l for l in priced if (l.get("used") or l.get("match") or l.get("cap")) and not any(l is r for r in rows)],
+                  key=lambda l: l["chaos"])
     # for the gauge: each listing's price and kind (green = the 3 the price comes from)
-    c["strip"] = [(l["chaos"], GOLD if l.get("cap") else GREEN if l.get("used") else (WARN if (l.get("more_mods") or l.get("bait")) else DIM)) for l in rows]
-    tag = lambda l: (l["note"] if l.get("note") else "bait, skipped" if l.get("bait") else "better: %s" % l.get("why", "more mods") if l.get("cap")
+    c["strip"] = [(l["chaos"], GOLD if l.get("cap") else GREEN if l.get("used") else (WARN if l.get("more_mods") else DIM)) for l in rows]
+    tag = lambda l: (l["note"] if l.get("note") else "better: %s" % l.get("why", "more mods") if l.get("cap")
                      else "better: %s" % (l.get("why") or "more mods") if l.get("more_mods")
                      else "close match" if l.get("close")
                      else "about %d%% weaker than yours" % l["weaker"] if l.get("weaker")
                      else "")   # (every search is instant buyout: no "in person" listings any more)
     # (price, age, tag, price colour): green = the 3 the price comes from; the tag says why a listing is different from mine
     c["rows"] = [(l["shown"] if l.get("shown") else fmt_price(l["chaos"], rate), ago(l.get("age_days", 0)), tag(l),
-                  GOLD if l.get("cap") else GREEN if l.get("used") else (DIM if l.get("bait") else FG)) for l in rows]
+                  GOLD if l.get("cap") else GREEN if l.get("used") else FG) for l in rows]
     return c
 
 
@@ -3148,8 +3181,8 @@ class App:
                          ("+12% increased Mana Regeneration Rate", 5, False)],
                "matched": [{"text": "+97 to maximum life", "range": "78-116"}, {"text": "Regenerate 22.4 life per second", "range": "18-26"},
                            {"text": "Adds 4 to 7 physical damage to attacks", "range": "5-6"}, {"text": "+24 to maximum life (implicit)", "range": "20-28"}],
-               "ignored": ["+# to strength", "+# to accuracy rating", "+# to maximum mana"], "notes": "skipped a lowest listing of 5",
-               "listings": [{"text": "5 chaos", "chaos": 5, "age_days": 1, "bait": True}, {"text": "30 chaos", "chaos": 30, "age_days": 2, "used": True},
+               "ignored": ["+# to strength", "+# to accuracy rating", "+# to maximum mana"], "notes": "priced as an attack item",
+               "listings": [{"text": "5 chaos", "chaos": 5, "age_days": 1, "weaker": 25}, {"text": "30 chaos", "chaos": 30, "age_days": 2, "used": True},
                             {"text": "40 chaos", "chaos": 40, "age_days": 0, "used": True}, {"text": "250 chaos", "chaos": 250, "age_days": 8, "used": True},
                             {"text": "1 divine", "chaos": 130, "age_days": 0, "more_mods": True}], "link": "https://www.pathofexile.com/trade"}
         self.show(build_content(out, self.rate))
