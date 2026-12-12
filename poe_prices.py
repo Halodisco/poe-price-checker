@@ -19,7 +19,7 @@ Each part below is the code of one former file. THIS file is the one to edit: th
 """
 import os, subprocess, sys, types
 
-VERSION = "1.0.27"
+VERSION = "1.0.28"
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 _PARTS = {}
@@ -1694,6 +1694,8 @@ def build(it, keys, mode, widen=1.0, need=None):
 # "if my rolls are 2 or 3 points below an item listed for 1 divine, price it close to that item, not at the cheapest").
 CLOSE = 0.2        # close match: at most this share worse AND at most this share better
 GOOD = 0.05        # as good as mine: at most this share worse overall (better by any amount) - the cheapest such sets the price
+FAR_BETTER = 0.5   # ...unless even the cheapest as-good one is this share better than mine: then it's only a roof
+ONE_SHORT = 0.25   # ...and a listing at most this share worse (one of my stats short) but much better overall can cap it
 CLOSE_TOL = 0.10   # a roll within 10% of mine counts as the same
 CLOSE_SPAN = 0.40  # ... and the difference counts in full once it is 50% apart
 
@@ -2061,7 +2063,7 @@ def _check(text, league, rate, me=""):
     # as good as mine: a rare listing no more than GOOD worse than mine overall (better by any amount) and not missing a
     # top-tier stat of mine, from every search. The cheapest of them is the price: a buyer takes it before mine (your call,
     # 2026-12-11: Apocalypse Turn showed 3c - a median capped at the 2nd better item - while a better ring was listed at 1c)
-    good, gstep = [], {}   # gstep: listing id -> the search step it was first found in
+    good, gstep, over = [], {}, []   # gstep: listing id -> the search step it was first found in; over: see below
     if new_flow and mine_vec:
         gp = {}
         for si, group in [(i, f[1]) for i, f in enumerate(found)] + [(None, ceiling)]:
@@ -2071,6 +2073,19 @@ def _check(text, league, rate, me=""):
                     if si is not None:
                         gstep[l["id"]] = si
         good = sorted(gp.values(), key=lambda l: l["chaos"])
+        # every as-good listing far stronger than mine (Spirit Hold: 80c / 280c / 560c, each ~2x mine): that's a roof, not my
+        # price. A listing missing one of my stats but much better overall (at most a quarter worse, at least a fifth better in
+        # all) is then what a buyer takes instead (Spirit Hold: 1c rings with 4 of its 5 stats and a lot more - your check,
+        # 2026-12-12). Only when the as-good ones are all far better, so Cataclysm Road (as-good boots close to it) is unchanged.
+        if good and good[0]["better"] > FAR_BETTER:
+            seen_ids = set(gp)
+            over = {}
+            for group in [f[1] for f in found] + [ceiling]:
+                for l in group:
+                    if ("worse" in l and l["id"] not in seen_ids and l["worse"] <= ONE_SHORT
+                            and 1 - l["worse"] + l["better"] >= 1 + CLOSE and l["chaos"] < good[0]["chaos"]):
+                        over.setdefault(l["id"], l)
+            over = sorted(over.values(), key=lambda l: l["chaos"])
     judged = None
     if not by_close and mine_vec and not good:
         pool = {}
@@ -2157,8 +2172,21 @@ def _check(text, league, rate, me=""):
                 if cap_at(c) <= ceil:
                     c.pop("note", None)
                     c.update(cap=True, more_mods=True, why="about as good or better on the key stats")
+        if over and over[0]["chaos"] < price:
+            # (see `over` above) the as-good listings are all far stronger than mine: one much better overall, short of one of my
+            # stats, listed for less, caps it
+            price = typical = ceil = over[0]["chaos"]
+            capped = True
+            n_over = len([l for l in over if l["chaos"] <= ceil])
+            source = "capped: %d much better overall (each short of one of your stats) %s listed for %s or less" % (
+                n_over, "is" if n_over == 1 else "are", fmt(ceil, rate))
+            for l in good + cl:
+                l.pop("used", None)
+            for l in over:
+                if l["chaos"] <= ceil:
+                    l.update(cap=True, more_mods=True, why="much better overall, without one of your stats")
         left_out = []   # compared on every stat, so nothing left out made the price
-        like = sorted({l["id"]: l for l in like + good + [c for c in cl if c.get("cap")]}.values(), key=lambda l: l["chaos"])
+        like = sorted({l["id"]: l for l in like + good + [c for c in cl + over if c.get("cap")]}.values(), key=lambda l: l["chaos"])
         # `track` watches the as-good listings, in the search most of them came from (was the weaker ones of the price search)
         at = [gstep[l["id"]] for l in good if l["id"] in gstep]
         if at:
