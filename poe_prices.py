@@ -19,7 +19,7 @@ Each part below is the code of one former file. THIS file is the one to edit: th
 """
 import os, subprocess, sys, types
 
-VERSION = "1.0.28"
+VERSION = "1.0.29"
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 _PARTS = {}
@@ -950,7 +950,7 @@ LOG_PATH = os.path.join(HERE, "engine_price_log.jsonl")      # own log: the sche
 WATCH_PATH = os.path.join(HERE, "engine_watch.json")
 SALES_PATH = os.path.join(HERE, "engine_sales.jsonl")
 MIN_LIKE = 5           # widen the "like yours" search until at least this many are listed
-BAIT_GAP = 5           # two prices this many chaos apart (and far apart in share) really disagree
+GAP_CHAOS = 5           # two prices this many chaos apart (and far apart in share) really disagree
 NINJA_GAP = 3          # uniques: more than this many times away from poe.ninja's price lowers the confidence one step
 RARE_KEYS = 6          # key stats per rare in the search (eighth review, 2026-12-11)
 LIFE_FROM_STR = True   # the trade site's "total maximum Life" counts Strength / 2 (checked live 2026-11-08: +55 life +35 str matched 60+)
@@ -2168,6 +2168,8 @@ def _check(text, league, rate, me=""):
             source = "capped: %d about as good or better are listed for %s or less" % (len([c for c in cl if cap_at(c) <= ceil]), fmt(ceil, rate))
             for l in good:
                 l.pop("used", None)
+            good[0].pop("match", None)   # it no longer sets the price (box label and log "g")
+            good[0]["note"] = "as good as yours or better"
             for c in cl:
                 if cap_at(c) <= ceil:
                     c.pop("note", None)
@@ -2182,6 +2184,11 @@ def _check(text, league, rate, me=""):
                 n_over, "is" if n_over == 1 else "are", fmt(ceil, rate))
             for l in good + cl:
                 l.pop("used", None)
+            good[0].pop("match", None)   # it no longer sets the price (box label and log "g")
+            good[0]["note"] = "as good as yours or better"
+            for c in cl:   # an earlier cl cap no longer sets the price either
+                for k in ("cap", "more_mods", "why"):
+                    c.pop(k, None)
             for l in over:
                 if l["chaos"] <= ceil:
                     l.update(cap=True, more_mods=True, why="much better overall, without one of your stats")
@@ -2297,7 +2304,7 @@ def _check(text, league, rate, me=""):
                                fmt(top, rate)))
         else:
             reasons.append("no close match with every key stat: priced from items WITHOUT %s, so yours is probably worth more" % ", ".join(left_out))
-    if capped and not good and typical is not None and typical > DISAGREE * price and typical - price >= BAIT_GAP:
+    if capped and not good and typical is not None and typical > DISAGREE * price and typical - price >= GAP_CHAOS:
         reasons.append("%s listed at %s, but %d about as good or better are listed for %s or less" % (
             "the one close match is" if n == 1 else "items like yours are", fmt(raw_typical, rate), len([c for c in cl if cap_at(c) <= ceil]), fmt(ceil, rate)))
     if judged:
@@ -2341,7 +2348,7 @@ def ninja_check(out, rate):
     if not n or not p or str(out.get("source", "")).startswith("poe.ninja"):
         return out
     hi, lo = max(n, p), min(n, p)
-    if hi > NINJA_GAP * lo and hi - lo >= BAIT_GAP:
+    if hi > NINJA_GAP * lo and hi - lo >= GAP_CHAOS:
         msg = "poe.ninja has this unique at %s (any rolls), this price is %s: check before listing" % (fmt(n, rate), fmt(p, rate))
         if out.get("confidence") == "High":
             out["confidence"] = "Medium"
