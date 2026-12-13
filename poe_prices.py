@@ -19,7 +19,7 @@ Each part below is the code of one former file. THIS file is the one to edit: th
 """
 import os, subprocess, sys, types
 
-VERSION = "1.0.29"
+VERSION = "1.0.30"
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 _PARTS = {}
@@ -803,6 +803,8 @@ def _advise(out, league, rate, me="", budget=MAX_CRAFT_SEARCHES, should_stop=Non
             it["links"] = old
         if extra_filters:
             q.setdefault("stats", []).append({"type": "and", "filters": extra_filters})
+        if ctx.get("craft_price"):   # rares: the cheapest crafted listing as good as this item, compared stat by stat
+            return ctx["craft_price"](q, texts, [f["id"] for f in extra_filters or []])
         return price_query(q, league, rate, me)
 
     def worth(price):
@@ -813,13 +815,13 @@ def _advise(out, league, rate, me="", budget=MAX_CRAFT_SEARCHES, should_stop=Non
     # ---- link upgrade: same item with 6 links (4L / 5L items of the types that can be 6-linked)
     if cls in LINK_CLASSES and it.get("links", 0) < 6:
         r = run([], links=6)
-        if r is not None and r["fair"] is None and ctx.get("can_loosen") and state["left"] > 0:  # nothing with every key stat: leave the least important out
+        if r is not None and r["low"] is None and ctx.get("can_loosen") and state["left"] > 0:  # nothing with every key stat: leave the least important out
             r = run([], links=6, loose=True)
             if r is not None:
                 r["partial"] = True
         if r is not None:
-            adv["links"] = {"from": it.get("links", 0), "price": r["fair"], "low": r["low"], "n": r["n"], "total": r["total"],
-                            "gain": (r["fair"] - base) if (r["fair"] is not None and base is not None) else None,
+            adv["links"] = {"from": it.get("links", 0), "price": r["low"], "low": r["low"], "n": r["n"], "total": r["total"],
+                            "gain": (r["low"] - base) if (r["low"] is not None and base is not None) else None,
                             "partial": r.get("partial", False), "link": r["link"]}
     # ---- bench crafts
     if it["rarity"] != "Rare" or it.get("corrupted"):
@@ -851,7 +853,7 @@ def _advise(out, league, rate, me="", budget=MAX_CRAFT_SEARCHES, should_stop=Non
         if r is None:
             break
         singles.append({"label": CRAFT_LABEL.get(text, text), "side": side, "id": sid, "text": text,
-                        "price": r["fair"], "n": r["n"], "total": r["total"], "net": worth(r["fair"]), "link": r["link"]})
+                        "price": r["low"], "n": r["n"], "total": r["total"], "net": worth(r["low"]), "link": r["link"]})
     adv["crafts"] = sorted(singles, key=lambda c: (c["net"] is None, -(c["net"] or 0)))
     good = [c for c in adv["crafts"] if c["net"] is not None and c["net"] > 0 and c["n"] >= 3]
     # ---- combinations of the best singles (2 and 3 crafts), as long as the free affixes allow it
@@ -870,8 +872,8 @@ def _advise(out, league, rate, me="", budget=MAX_CRAFT_SEARCHES, should_stop=Non
         r = run([{"id": c["id"]} for c in pick], texts=tuple(c["text"] for c in pick))
         if r is None:
             break
-        adv["crafts"].append({"label": "+ " + " + ".join(c["label"].lstrip("+ ") for c in pick), "side": "combo", "id": None, "price": r["fair"], "n": r["n"],
-                              "total": r["total"], "net": (r["fair"] - base - cost * size) if (r["fair"] is not None and base is not None) else None,
+        adv["crafts"].append({"label": "+ " + " + ".join(c["label"].lstrip("+ ") for c in pick), "side": "combo", "id": None, "price": r["low"], "n": r["n"],
+                              "total": r["total"], "net": (r["low"] - base - cost * size) if (r["low"] is not None and base is not None) else None,
                               "link": r["link"], "size": size})
     return adv
 
@@ -1638,6 +1640,11 @@ def build(it, keys, mode, widen=1.0, need=None):
     elif socketed_jewellery(it):
         q["filters"]["socket_filters"] = {"filters": {"sockets": {"min": it["sockets"]}}}
     wf, af, must = {}, {}, []
+    # "any N of": the item's most valuable stat is never the one left out (Behemoth Pendant, 2026-12-13: "any 3 of 4" returned
+    # 664 amulets, the 10 cheapest all without its +23% DoT multiplier - none comparable - so the 25c from the 3 with all four
+    # stood, while ones missing only the minor lightning damage went for 1c). Keys come most valuable first.
+    top_key = next((e for e in keys if e["kind"] in ("mod", "total") and not e.get("fractured") and not e.get("must")), None) \
+        if need is not None and need >= 2 else None
     for e in keys:
         if e["kind"] == "defence_floor":   # same kind of base: my main defence type at least half of mine, in every search
             af[e["def"]] = {"min": e["value"]}
@@ -1662,7 +1669,7 @@ def build(it, keys, mode, widen=1.0, need=None):
             f = [{"id": i, "value": lim} if lim else {"id": i} for i in e["ids"]]
             if e.get("options"):   # a choice stat: the stat id with the number of the choice
                 f = [{"id": i, "value": {"option": o}} for i, o in zip(e["ids"], e["options"])]
-            if e.get("fractured") or e.get("must") or e["kind"] == "enchant":
+            if e.get("fractured") or e.get("must") or e["kind"] == "enchant" or e is top_key:
                 # the fractured mod / an anoint / a cluster jewel's size and type: required in every search, also "any N of"
                 must.append(f)
                 continue
@@ -1674,7 +1681,7 @@ def build(it, keys, mode, widen=1.0, need=None):
     if need is not None and q["stats"]:
         # one "count" group: an item matching any `need` of them is returned (a stat under several ids still counts once,
         # since an item carries only one of those ids)
-        q["stats"] = [{"type": "count", "value": {"min": need}, "filters": [f for g in q["stats"] for f in g["filters"]]}]
+        q["stats"] = [{"type": "count", "value": {"min": need - (1 if top_key is not None else 0)}, "filters": [f for g in q["stats"] for f in g["filters"]]}]
     for f in must:
         q["stats"].append({"type": "and", "filters": f} if len(f) == 1 else {"type": "count", "value": {"min": 1}, "filters": f})
     if wf:
@@ -1695,6 +1702,7 @@ def build(it, keys, mode, widen=1.0, need=None):
 CLOSE = 0.2        # close match: at most this share worse AND at most this share better
 GOOD = 0.05        # as good as mine: at most this share worse overall (better by any amount) - the cheapest such sets the price
 FAR_BETTER = 0.5   # ...unless even the cheapest as-good one is this share better than mine: then it's only a roof
+UNDER_MAX = 1.5    # priced under a clearly better listing: its price / how much better it is, at most a third off (/ 1.5)
 ONE_SHORT = 0.25   # ...and a listing at most this share worse (one of my stats short) but much better overall can cap it
 CLOSE_TOL = 0.10   # a roll within 10% of mine counts as the same
 CLOSE_SPAN = 0.40  # ... and the difference counts in full once it is 50% apart
@@ -1979,7 +1987,7 @@ def _check(text, league, rate, me=""):
                 break
             q = build(it, keys, "min", need=need)
             partial[id(q)] = need
-            got = go(q, "any %d of the %d key stats" % (need, k_mods), enough=10)
+            got = go(q, "any %d of the %d key stats%s" % (need, k_mods, " (always with %s)" % mod_keys[0]["label"] if need >= 2 else ""), enough=10)
         frac_keys = [k for k in keys if k.get("fractured")]
         if not any(f[1] for f in found) and frac_keys:
             # still nothing for a fractured item: the same fractured mod (+ DPS / defences) is what a crafter compares
@@ -2086,6 +2094,17 @@ def _check(text, league, rate, me=""):
                             and 1 - l["worse"] + l["better"] >= 1 + CLOSE and l["chaos"] < good[0]["chaos"]):
                         over.setdefault(l["id"], l)
             over = sorted(over.values(), key=lambda l: l["chaos"])
+        elif not good:
+            # nothing as good as mine at all: a listing at most a quarter worse (one of my stats short) but at least a fifth better
+            # overall caps whatever price the close matches / judgement give below (Behemoth Pendant, 2026-12-13: 25c from 3
+            # amulets with all four stats, while ones with its DoT multiplier and much more, short only its fire damage, were 1-2c.
+            # Log replay: 3 of 47 such rares change - Ancient Orb 2->1, Foul Song 5->3, Chimeric Creed 20->1)
+            over = {}
+            for group in [f[1] for f in found] + [ceiling]:
+                for l in group:
+                    if "worse" in l and l["worse"] <= ONE_SHORT and 1 - l["worse"] + l["better"] >= 1 + CLOSE:
+                        over.setdefault(l["id"], l)
+            over = sorted(over.values(), key=lambda l: l["chaos"])
     judged = None
     if not by_close and mine_vec and not good:
         pool = {}
@@ -2108,6 +2127,10 @@ def _check(text, league, rate, me=""):
     typical = statistics.median(adj(l) for l in use[:3]) if use else None
     # the same middle as LISTED (no adjustment): craft advice compares it with listed prices of crafted items (review, 2026-12-10)
     raw_typical = statistics.median(l["chaos"] for l in use[:3]) if use else None
+    # craft advice compares the CHEAPEST like yours with the cheapest like yours WITH the craft (both as listed). The middle of 3
+    # blew up when only a few, much stronger items had the craft (Glyph Saw, 2026-12-13: "+ added phys" showed ~50c from 4
+    # far better swords; the cheapest of them was 4c)
+    raw_low = min(l["chaos"] for l in use) if use else None
     price, source = typical, "middle of the 3 cheapest like yours" + (" (each adjusted for being a bit better or worse than yours)" if by_close else "")
     # fewer than 3: the median of 2 is just their average, which means nothing when they are far apart (Maelstrom Branch: close
     # matches at 1c and 149c gave 75c, while 777 similar staves were listed from 1c). The cheapest one is what a buyer pays.
@@ -2132,44 +2155,63 @@ def _check(text, league, rate, me=""):
         # the ceiling is the search's own listings: the close matches already set the price, so only items clearly BETTER than
         # mine cap it (ninth review, 2026-12-11)
         cl = [c for c in cl if not c.get("close")] if mine_vec else []   # no comparison: no cap
-    # a capping item a bit WEAKER than mine caps at its price raised for that (18% weaker at 10c caps at ~12c); a better one caps
-    # at its own price (mine is worth at most that)
-    cap_at = lambda c: c["chaos"] / min(1.0, max(0.5, 1 - c["worse"] + c["better"])) if "worse" in c else c["chaos"]
+    # a capping item a bit WEAKER than mine caps at its price raised for that (18% weaker at 10c caps at ~12c); one about as good
+    # caps at its own price; one CLEARLY better (over CLOSE better overall) caps BELOW its price, by how much better it is, at most
+    # a third off: a buyer takes the better one at the same price (your call, 2026-12-13; reviewer's replay: 15 of 44 as-good
+    # prices change, e.g. Grim Knuckle 40 -> 25c, Torment Nock 7 -> 4c)
+    ratio = lambda l: 1 - l["worse"] + l["better"]
+    below = lambda l: l["chaos"] / min(UNDER_MAX, ratio(l)) if ("worse" in l and ratio(l) > 1 + CLOSE) else l["chaos"]
+    cap_at = lambda c: (below(c) if ratio(c) > 1 + CLOSE else c["chaos"] / min(1.0, max(0.5, ratio(c)))) if "worse" in c else c["chaos"]
     cl = sorted(cl, key=cap_at)
+    roof_under = None   # priced under a clearly better listing: the final rounding must stay under its price
+
+    def cap_source(c, ceil):
+        if cap_at(c) < c["chaos"]:
+            return "capped under a clearly better item listed for %s (about %d%% better than yours)" % (fmt(c["chaos"], rate), round((ratio(c) - 1) * 100))
+        return "capped: %d about as good or better are listed for %s or less" % (len([x for x in cl if cap_at(x) <= ceil]), fmt(ceil, rate))
     # the cheapest one caps it (was the 2nd cheapest, against fake-cheap listings): every search is instant buyout, so its price is
     # a real sale (your call, 2026-12-11)
     ceil = cap_at(cl[0]) if cl else None
     capped = ceil is not None and (price is None or ceil < price)
     if capped:
-        price, source = ceil, "capped: %d about as good or better are listed for %s or less" % (len([c for c in cl if cap_at(c) <= ceil]), fmt(ceil, rate))
+        price, source = ceil, cap_source(cl[0], ceil)
+        roof_under = cl[0]["chaos"] if ceil < cl[0]["chaos"] else None
         for c in cl:
             if cap_at(c) <= ceil:
                 c.update(cap=True, more_mods=True, why="about as good or better on the key stats")
     if good:
         # the price: the cheapest listing as good as mine, as listed (mine is worth at most that). Not skipped however cheap:
         # every search is instant buyout, so it is a real sale anyone can make (your call, 2026-12-11)
-        # (raw_typical stays the middle of the 3 cheapest like yours, as listed: craft advice compares it with the middle of 3
-        # crafted items - one cheapest listing against a middle of 3 showed a gain for nearly every craft; bug hunt, 2026-12-11)
+        # (craft advice uses raw_low, the cheapest like yours as listed, against the cheapest crafted one: see raw_low above)
         for l in like + ceiling + good:
             for k in ("used", "cap", "more_mods", "why"):
                 l.pop(k, None)
         use, capped, ceil = list(good), False, None
-        price = typical = good[0]["chaos"]
-        source = "the cheapest listed as good as yours or better"
-        good[0].update(used=True, match=True, note="as good as yours or better: sets the price")
-        for l in good[1:]:
+        # the one that sets it: the lowest after pricing under the clearly better ones (a dearer but much better listing can
+        # give a lower figure than a cheaper one about as good as mine)
+        setter = min(good, key=below)
+        price = typical = below(setter)
+        roof_under = setter["chaos"] if price < setter["chaos"] else None
+        if price < setter["chaos"]:
+            source = "under an item as good as yours or better listed for %s (about %d%% better than yours)" % (
+                fmt(setter["chaos"], rate), round((ratio(setter) - 1) * 100))
+        else:
+            source = "the cheapest listed as good as yours or better"
+        for l in good:
             l["note"] = "as good as yours or better"
+        setter.update(used=True, match=True, note="as good as yours or better: sets the price")
         # ...but never above a clearly better item listed for less: one a bit under mine on a stat or two (up to CLOSE) but far
         # better overall is not "as good" by GOOD, yet a buyer takes it first (bug hunt, 2026-12-11: Ancient Leer 5c, with four
         # such listed at 1-3c)
         if cl and cap_at(cl[0]) < price:
             price = typical = ceil = cap_at(cl[0])
             capped = True
-            source = "capped: %d about as good or better are listed for %s or less" % (len([c for c in cl if cap_at(c) <= ceil]), fmt(ceil, rate))
+            source = cap_source(cl[0], ceil)
+            roof_under = cl[0]["chaos"] if ceil < cl[0]["chaos"] else None
             for l in good:
                 l.pop("used", None)
-            good[0].pop("match", None)   # it no longer sets the price (box label and log "g")
-            good[0]["note"] = "as good as yours or better"
+            setter.pop("match", None)   # it no longer sets the price (box label and log "g")
+            setter["note"] = "as good as yours or better"
             for c in cl:
                 if cap_at(c) <= ceil:
                     c.pop("note", None)
@@ -2178,14 +2220,14 @@ def _check(text, league, rate, me=""):
             # (see `over` above) the as-good listings are all far stronger than mine: one much better overall, short of one of my
             # stats, listed for less, caps it
             price = typical = ceil = over[0]["chaos"]
-            capped = True
+            capped, roof_under = True, None
             n_over = len([l for l in over if l["chaos"] <= ceil])
             source = "capped: %d much better overall (each short of one of your stats) %s listed for %s or less" % (
                 n_over, "is" if n_over == 1 else "are", fmt(ceil, rate))
             for l in good + cl:
                 l.pop("used", None)
-            good[0].pop("match", None)   # it no longer sets the price (box label and log "g")
-            good[0]["note"] = "as good as yours or better"
+            setter.pop("match", None)   # it no longer sets the price (box label and log "g")
+            setter["note"] = "as good as yours or better"
             for c in cl:   # an earlier cl cap no longer sets the price either
                 for k in ("cap", "more_mods", "why"):
                     c.pop(k, None)
@@ -2205,7 +2247,7 @@ def _check(text, league, rate, me=""):
             for k in ("used", "cap", "more_mods", "why"):
                 l.pop(k, None)
         use, price, typical, capped, ceil = judged["used"], judged["price"], judged["price"], False, None
-        raw_typical = typical
+        raw_typical = raw_low = typical
         notes = []
         if judged.get("floor"):
             source = "at least %s: nothing listed has all your important stats - items missing one of them go for %s" % (
@@ -2229,6 +2271,22 @@ def _check(text, league, rate, me=""):
                 l.update(more_mods=True, why="about %d%% better than yours" % round((l["ratio"] - 1) * 100))
             elif l["ratio"] <= 0.9:
                 l["weaker"] = round((1 - l["ratio"]) * 100)
+    if not good and over and price is not None and over[0]["chaos"] < price:
+        # (see `over` above) nothing as good as mine: one much better overall, short of one of my stats, listed for less caps it
+        for l in like + ceiling:   # no longer what set the price: their marks go (box rows and log flags)
+            l.pop("used", None)
+            if l.get("cap"):
+                for k in ("cap", "more_mods", "why"):
+                    l.pop(k, None)
+        price = typical = ceil = over[0]["chaos"]
+        capped, roof_under = True, None
+        n_over = len([l for l in over if l["chaos"] <= ceil])
+        source = "capped: %d much better overall (each short of one of your stats) %s listed for %s or less" % (
+            n_over, "is" if n_over == 1 else "are", fmt(ceil, rate))
+        for l in over:
+            if l["chaos"] <= ceil:
+                l.update(cap=True, more_mods=True, why="much better overall, without one of your stats")
+        like = sorted({l["id"]: l for l in like + [l for l in over if l.get("cap")]}.values(), key=lambda l: l["chaos"])
     shown = {l["id"]: l for l in like}
     for c in ceiling:
         if c.get("cap") and c["id"] not in shown:
@@ -2238,6 +2296,41 @@ def _check(text, league, rate, me=""):
     # (new rare search: the ceiling IS the first search's listings - logged once)
     fetched = [(i, l) for i, f in enumerate(found) for l in f[1]] + ([] if new_flow else [("ceiling", l) for l in ceiling])
     ring_sockets = socketed_jewellery(it)
+    craft_price = None
+    if new_flow and mine_vec:
+        # craft advice (Ctrl+F): what this item WITH a craft (or 6 links) sells for = the cheapest crafted listing as good as mine
+        # on my stats, compared stat by stat as the price is - but not far stronger than mine: a much better item that happens to
+        # have the craft is no price for mine (Glyph Saw, 2026-12-13: "+ added phys" showed ~50c, then ~20c, from 4 swords with
+        # ~25% attack speed and up to 4x its physical DPS). The stats the craft raises are left out of the comparison on both sides.
+        def craft_price(q, texts=(), sids=()):
+            raised = set()
+            for t in texts or ():
+                raised |= CRAFT_RAISES.get(t, set())
+            nums = {s.split("stat_")[-1] for s in sids or ()}
+
+            def drop(v):
+                return {k: x for k, x in v.items() if not ((k[0] in ("total", "weapon") and k[1] in raised)
+                                                          or (k[0] == "defence" and "defence" in raised) or (k[0] == "mod" and k[1] in nums))}
+            m = drop(mine_vec)
+            n_all, ls, csid = run(q, league, mine, rate, fetch=20)
+            ok = []
+            for l in ls:
+                li = l.get("item")
+                if not (m and li):
+                    continue
+                try:
+                    tv = drop(stat_vector(listing_it(it, li), listing_mods(li), role))
+                    w, b = closeness(m, tv)
+                    if w <= GOOD and b <= FAR_BETTER and not lacks_top(m, tv):
+                        ok.append(l["chaos"])
+                except Exception:
+                    continue
+            ok.sort()
+            return {"total": n_all, "n": len(ok), "low": base.tidy(ok[0], rate) if ok else None, "fair": None,
+                    "link": "%s/trade/search/%s/%s" % (base.BASE, urllib.parse.quote(league), csid)}
+    # the item's own price for craft advice: with craft_price, the price itself (the cheapest as good as mine), so both sides
+    # are measured the same way; otherwise the cheapest like yours as listed
+    like_base = price if (craft_price and good and price is not None) else raw_low
     out = {"_fetched": fetched, "_keys": [e["label"] for e in keys],
            # for the box: each key stat with its tier, and whether it was searched (False = left out to find enough items)
            "stats": [(e["label"], e.get("tier"), any(e is u for u in used_keys)) for e in keys] +
@@ -2251,7 +2344,7 @@ def _check(text, league, rate, me=""):
            "searches": [(t, 0) for t in trail], "open_affixes": base.open_affixes(it), "role": role, "_text": text,
            # for craft advice (Ctrl+F): this item, its "like yours" search (plus the crafts tested) and what items like it are listed for
            "_ctx": {"engine": True, "it": it, "can_loosen": len(used_keys) >= 3,
-                    "like_price": base.tidy(raw_typical, rate) if raw_typical is not None else None,
+                    "like_price": base.tidy(like_base, rate) if like_base is not None else None, "craft_price": craft_price,
                     # craft advice searches the same way the price was found (new rare search: min-only)
                     # ...including "any K-1 of them" when that is where the price came from (twelfth review: the full search was
                     # stricter than the price's own, found too few, and gave no advice)
@@ -2275,6 +2368,12 @@ def _check(text, league, rate, me=""):
         return base.add_ninja(out, it, league, rate)
     n = len(use)
     out["suggested_chaos"] = out["fair_chaos"] = base.tidy(price, rate, down=bool(good or (ceil is not None and price == ceil) or (judged and (judged["roof"] or judged.get("floor")))))
+    if roof_under is not None and not judged:
+        # priced under a clearly better listing: the nearest tidy step, as long as it stays under that listing (rounding down
+        # turned a third off into half: 13c under a 20c item became 10c)
+        near = base.tidy(price, rate)
+        if near < roof_under:
+            out["suggested_chaos"] = out["fair_chaos"] = near
     out["source"] = source
     out["cheapest_chaos"] = like[0]["chaos"] if like else None
     # Low confidence, each with its reason: few comparables; key stats left out (the comparables are then WORSE items, so the price
