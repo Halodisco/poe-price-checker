@@ -19,7 +19,7 @@ Each part below is the code of one former file. THIS file is the one to edit: th
 """
 import os, subprocess, sys, types
 
-VERSION = "1.0.30"
+VERSION = "1.0.31"
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 _PARTS = {}
@@ -2164,6 +2164,18 @@ def _check(text, league, rate, me=""):
     cap_at = lambda c: (below(c) if ratio(c) > 1 + CLOSE else c["chaos"] / min(1.0, max(0.5, ratio(c)))) if "worse" in c else c["chaos"]
     cl = sorted(cl, key=cap_at)
     roof_under = None   # priced under a clearly better listing: the final rounding must stay under its price
+    # a much-better-overall listing short of one of my stats (`over`) caps BELOW its price too, by how much better it is, like an
+    # as-good one (your report, 2026-12-14: Sorrow Eye priced 55c, equal to a 55c ring 25% better overall)
+    over_setter = min(over, key=below) if over else None
+    over_after_judged = False
+
+    def over_source(ceil):
+        o = over_setter
+        if ceil < o["chaos"]:
+            return "capped under an item much better overall (short of one of your stats) listed for %s (about %d%% better than yours)" % (
+                fmt(o["chaos"], rate), round((ratio(o) - 1) * 100))
+        n = len([l for l in over if l["chaos"] <= ceil])
+        return "capped: %d much better overall (each short of one of your stats) %s listed for %s or less" % (n, "is" if n == 1 else "are", fmt(ceil, rate))
 
     def cap_source(c, ceil):
         if cap_at(c) < c["chaos"]:
@@ -2216,14 +2228,12 @@ def _check(text, league, rate, me=""):
                 if cap_at(c) <= ceil:
                     c.pop("note", None)
                     c.update(cap=True, more_mods=True, why="about as good or better on the key stats")
-        if over and over[0]["chaos"] < price:
+        if over and below(over_setter) < price:
             # (see `over` above) the as-good listings are all far stronger than mine: one much better overall, short of one of my
             # stats, listed for less, caps it
-            price = typical = ceil = over[0]["chaos"]
-            capped, roof_under = True, None
-            n_over = len([l for l in over if l["chaos"] <= ceil])
-            source = "capped: %d much better overall (each short of one of your stats) %s listed for %s or less" % (
-                n_over, "is" if n_over == 1 else "are", fmt(ceil, rate))
+            price = typical = ceil = below(over_setter)
+            capped, roof_under = True, (over_setter["chaos"] if ceil < over_setter["chaos"] else None)
+            source = over_source(ceil)
             for l in good + cl:
                 l.pop("used", None)
             setter.pop("match", None)   # it no longer sets the price (box label and log "g")
@@ -2232,7 +2242,7 @@ def _check(text, league, rate, me=""):
                 for k in ("cap", "more_mods", "why"):
                     c.pop(k, None)
             for l in over:
-                if l["chaos"] <= ceil:
+                if l["chaos"] <= over_setter["chaos"]:
                     l.update(cap=True, more_mods=True, why="much better overall, without one of your stats")
         left_out = []   # compared on every stat, so nothing left out made the price
         like = sorted({l["id"]: l for l in like + good + [c for c in cl + over if c.get("cap")]}.values(), key=lambda l: l["chaos"])
@@ -2271,20 +2281,19 @@ def _check(text, league, rate, me=""):
                 l.update(more_mods=True, why="about %d%% better than yours" % round((l["ratio"] - 1) * 100))
             elif l["ratio"] <= 0.9:
                 l["weaker"] = round((1 - l["ratio"]) * 100)
-    if not good and over and price is not None and over[0]["chaos"] < price:
+    if not good and over and price is not None and below(over_setter) < price:
         # (see `over` above) nothing as good as mine: one much better overall, short of one of my stats, listed for less caps it
         for l in like + ceiling:   # no longer what set the price: their marks go (box rows and log flags)
             l.pop("used", None)
             if l.get("cap"):
                 for k in ("cap", "more_mods", "why"):
                     l.pop(k, None)
-        price = typical = ceil = over[0]["chaos"]
-        capped, roof_under = True, None
-        n_over = len([l for l in over if l["chaos"] <= ceil])
-        source = "capped: %d much better overall (each short of one of your stats) %s listed for %s or less" % (
-            n_over, "is" if n_over == 1 else "are", fmt(ceil, rate))
+        price = typical = ceil = below(over_setter)
+        capped, roof_under = True, (over_setter["chaos"] if ceil < over_setter["chaos"] else None)
+        over_after_judged = bool(judged)   # this cap replaces the judged price: its rounding rule applies (below)
+        source = over_source(ceil)
         for l in over:
-            if l["chaos"] <= ceil:
+            if l["chaos"] <= over_setter["chaos"]:
                 l.update(cap=True, more_mods=True, why="much better overall, without one of your stats")
         like = sorted({l["id"]: l for l in like + [l for l in over if l.get("cap")]}.values(), key=lambda l: l["chaos"])
     shown = {l["id"]: l for l in like}
@@ -2368,7 +2377,7 @@ def _check(text, league, rate, me=""):
         return base.add_ninja(out, it, league, rate)
     n = len(use)
     out["suggested_chaos"] = out["fair_chaos"] = base.tidy(price, rate, down=bool(good or (ceil is not None and price == ceil) or (judged and (judged["roof"] or judged.get("floor")))))
-    if roof_under is not None and not judged:
+    if roof_under is not None and (not judged or over_after_judged):
         # priced under a clearly better listing: the nearest tidy step, as long as it stays under that listing (rounding down
         # turned a third off into half: 13c under a 20c item became 10c)
         near = base.tidy(price, rate)
@@ -2411,7 +2420,12 @@ def _check(text, league, rate, me=""):
         out["judged"] = True
         out["summary"] = "the %d listings most like yours, compared stat by stat" % len(judged["near"])
         reasons = ["nothing listed is a close match: this is a judgement from how the nearest listings' stats compare with yours"]
-        if judged.get("floor"):
+        if over_after_judged:
+            # an item much better overall (short of one of my stats) capped the judged price: a top, not a floor
+            out["summary"] = "nothing listed has all your important stats"
+            reasons = ["nothing listed has all your important stats; one much better overall (short of one of them) is listed for %s, so yours is priced under it" % (
+                fmt(over_setter["chaos"], rate))]
+        elif judged.get("floor"):
             # only weaker items are listed: a floor, not a price. With a better item listed, the range between the two
             out["at_least"] = True
             out["summary"] = "nothing listed has all your important stats"
