@@ -19,7 +19,7 @@ Each part below is the code of one former file. THIS file is the one to edit: th
 """
 import os, subprocess, sys, types
 
-VERSION = "1.0.33"
+VERSION = "1.0.34"
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 _PARTS = {}
@@ -2175,6 +2175,14 @@ def _check(text, league, rate, me=""):
     cap_at = lambda c: (below(c) if ratio(c) > 1 + CLOSE else c["chaos"] / min(1.0, max(0.5, ratio(c)))) if "worse" in c else c["chaos"]
     cl = sorted(cl, key=cap_at)
     roof_under = None   # priced under a clearly better listing: the final rounding must stay under its price
+
+    def good_note(l):
+        # the box row for a listing at least as good as mine says HOW it compares, not "as good as yours or better" for an
+        # identical one and one twice as strong alike (your report, 2026-12-16)
+        r = ratio(l) if "worse" in l else 1.0
+        if r >= 1 + CLOSE:
+            return "better than yours (about %d%% better)" % round((r - 1) * 100)
+        return "a bit better than yours" if r >= 1.05 else "about the same as yours"
     # a much-better-overall listing short of one of my stats (`over`) caps BELOW its price too, by how much better it is, like an
     # as-good one (your report, 2026-12-14: Sorrow Eye priced 55c, equal to a 55c ring 25% better overall)
     over_setter = min(over, key=below) if over else None
@@ -2216,13 +2224,13 @@ def _check(text, league, rate, me=""):
         price = typical = below(setter)
         roof_under = setter["chaos"] if price < setter["chaos"] else None
         if price < setter["chaos"]:
-            source = "under an item as good as yours or better listed for %s (about %d%% better than yours)" % (
+            source = "under a better item listed for %s (about %d%% better than yours)" % (
                 fmt(setter["chaos"], rate), round((ratio(setter) - 1) * 100))
         else:
             source = "the cheapest listed as good as yours or better"
         for l in good:
-            l["note"] = "as good as yours or better"
-        setter.update(used=True, match=True, note="as good as yours or better: sets the price")
+            l["note"] = good_note(l)
+        setter.update(used=True, match=True, note=good_note(setter) + ": sets the price")
         # ...but never above a clearly better item listed for less: one a bit under mine on a stat or two (up to CLOSE) but far
         # better overall is not "as good" by GOOD, yet a buyer takes it first (bug hunt, 2026-12-11: Ancient Leer 5c, with four
         # such listed at 1-3c)
@@ -2234,7 +2242,7 @@ def _check(text, league, rate, me=""):
             for l in good:
                 l.pop("used", None)
             setter.pop("match", None)   # it no longer sets the price (box label and log "g")
-            setter["note"] = "as good as yours or better"
+            setter["note"] = good_note(setter)
             for c in cl:
                 if cap_at(c) <= ceil:
                     c.pop("note", None)
@@ -2250,7 +2258,7 @@ def _check(text, league, rate, me=""):
             for l in good + cl:
                 l.pop("used", None)
             setter.pop("match", None)
-            setter["note"] = "as good as yours or better"
+            setter["note"] = good_note(setter)
             for c in cl:
                 for k in ("cap", "more_mods", "why"):
                     c.pop(k, None)
@@ -2266,7 +2274,7 @@ def _check(text, league, rate, me=""):
             for l in good + cl:
                 l.pop("used", None)
             setter.pop("match", None)   # it no longer sets the price (box label and log "g")
-            setter["note"] = "as good as yours or better"
+            setter["note"] = good_note(setter)
             for c in cl:   # an earlier cl cap no longer sets the price either
                 for k in ("cap", "more_mods", "why"):
                     c.pop(k, None)
