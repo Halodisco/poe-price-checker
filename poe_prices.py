@@ -19,7 +19,7 @@ Each part below is the code of one former file. THIS file is the one to edit: th
 """
 import os, subprocess, sys, types
 
-VERSION = "1.0.34"
+VERSION = "1.0.35"
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 _PARTS = {}
@@ -2250,11 +2250,11 @@ def _check(text, league, rate, me=""):
         # ...nor above a close match listed for less: near-identical to mine, a little short on minor stats, raised for that
         # (your report, 2026-12-16: Gale Vessel 150c from one as-good jewel, while two with the same passives, enchant and both
         # notables, short only +8% res, were 20c)
-        near = sorted((l for l in close if "worse" in l and not l.get("lacks_top")), key=cap_at)
-        if near and cap_at(near[0]) < price:
-            price = typical = ceil = cap_at(near[0])
+        near_close = sorted((l for l in close if "worse" in l and not l.get("lacks_top")), key=cap_at)
+        if near_close and cap_at(near_close[0]) < price:
+            price = typical = ceil = cap_at(near_close[0])
             capped, roof_under = True, None
-            source = "capped: a close match (about as good as yours, a little weaker on minor stats) is listed for %s" % fmt(near[0]["chaos"], rate)
+            source = "capped: a close match (about as good as yours, a little weaker on minor stats) is listed for %s" % fmt(near_close[0]["chaos"], rate)
             for l in good + cl:
                 l.pop("used", None)
             setter.pop("match", None)
@@ -2262,9 +2262,10 @@ def _check(text, league, rate, me=""):
             for c in cl:
                 for k in ("cap", "more_mods", "why"):
                     c.pop(k, None)
-            for l in near:
+            # (a note, not "why": the box puts "better:" before a cap row's why, and these are a little WEAKER - review 2026-12-16)
+            for l in near_close:
                 if cap_at(l) <= ceil:
-                    l.update(cap=True, why="a close match listed for less")
+                    l.update(cap=True, note="close match, listed for less" + (": sets the price" if l is near_close[0] else ""))
         if over and below(over_setter) < price:
             # (see `over` above) the as-good listings are all far stronger than mine: one much better overall, short of one of my
             # stats, listed for less, caps it
@@ -2278,6 +2279,10 @@ def _check(text, league, rate, me=""):
             for c in cl:   # an earlier cl cap no longer sets the price either
                 for k in ("cap", "more_mods", "why"):
                     c.pop(k, None)
+            for l in near_close:   # ...nor an earlier close-match cap (review 2026-12-16: its row kept "listed for less", log "x")
+                if l.get("cap"):
+                    l.pop("cap", None)
+                    l.pop("note", None)
             for l in over:
                 if l["chaos"] <= over_setter["chaos"]:
                     l.update(cap=True, more_mods=True, why="much better overall, without one of your stats")
@@ -2322,6 +2327,7 @@ def _check(text, league, rate, me=""):
         # (see `over` above) nothing as good as mine: one much better overall, short of one of my stats, listed for less caps it
         for l in like + ceiling:   # no longer what set the price: their marks go (box rows and log flags)
             l.pop("used", None)
+            l.pop("note", None)   # the judged floor's "missing one..." / "the most yours is worth" (review 2026-12-16)
             if l.get("cap"):
                 for k in ("cap", "more_mods", "why"):
                     l.pop(k, None)
@@ -2334,7 +2340,7 @@ def _check(text, league, rate, me=""):
                 l.update(cap=True, more_mods=True, why="much better overall, without one of your stats")
         like = sorted({l["id"]: l for l in like + [l for l in over if l.get("cap")]}.values(), key=lambda l: l["chaos"])
     shown = {l["id"]: l for l in like}
-    for c in ceiling:
+    for c in ceiling + cl:   # (cl: a cap from any search since 1.0.32 - review 2026-12-16: the 5c listing that set it wasn't shown)
         if c.get("cap") and c["id"] not in shown:
             shown[c["id"]] = c
     # for the log: every listing looked at, so pricing changes can be replayed on past checks without trade searches (review,
@@ -2418,7 +2424,12 @@ def _check(text, league, rate, me=""):
         # priced under a clearly better listing: the nearest tidy step, as long as it stays under that listing (rounding down
         # turned a third off into half: 13c under a 20c item became 10c)
         near = base.tidy(price, rate)
-        if near < roof_under:
+        # ...and under every other listing that caps it too: rounding 13.3c up to 15c put it above an identical 14c item (review,
+        # 2026-12-16). Each listing's limit: a clearly better one (incl. the one that sets the price) its listed price, which the
+        # rounding must stay under; one about as good, or a bit weaker (raised for that), its cap_at, which it may reach.
+        lim = lambda l: (l["chaos"] - 1e-9) if ("worse" in l and ratio(l) > 1 + CLOSE) else cap_at(l)
+        limits = [lim(l) for l in good + cl + [c for c in close if "worse" in c and not c.get("lacks_top")] + over]
+        if near < roof_under and all(near <= x + 1e-9 for x in limits):
             out["suggested_chaos"] = out["fair_chaos"] = near
     out["source"] = source
     out["cheapest_chaos"] = like[0]["chaos"] if like else None
