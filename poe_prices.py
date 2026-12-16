@@ -19,7 +19,7 @@ Each part below is the code of one former file. THIS file is the one to edit: th
 """
 import os, subprocess, sys, types
 
-VERSION = "1.0.32"
+VERSION = "1.0.33"
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 _PARTS = {}
@@ -2239,6 +2239,24 @@ def _check(text, league, rate, me=""):
                 if cap_at(c) <= ceil:
                     c.pop("note", None)
                     c.update(cap=True, more_mods=True, why="about as good or better on the key stats")
+        # ...nor above a close match listed for less: near-identical to mine, a little short on minor stats, raised for that
+        # (your report, 2026-12-16: Gale Vessel 150c from one as-good jewel, while two with the same passives, enchant and both
+        # notables, short only +8% res, were 20c)
+        near = sorted((l for l in close if "worse" in l and not l.get("lacks_top")), key=cap_at)
+        if near and cap_at(near[0]) < price:
+            price = typical = ceil = cap_at(near[0])
+            capped, roof_under = True, None
+            source = "capped: a close match (about as good as yours, a little weaker on minor stats) is listed for %s" % fmt(near[0]["chaos"], rate)
+            for l in good + cl:
+                l.pop("used", None)
+            setter.pop("match", None)
+            setter["note"] = "as good as yours or better"
+            for c in cl:
+                for k in ("cap", "more_mods", "why"):
+                    c.pop(k, None)
+            for l in near:
+                if cap_at(l) <= ceil:
+                    l.update(cap=True, why="a close match listed for less")
         if over and below(over_setter) < price:
             # (see `over` above) the as-good listings are all far stronger than mine: one much better overall, short of one of my
             # stats, listed for less, caps it
@@ -2406,7 +2424,7 @@ def _check(text, league, rate, me=""):
     if n < 3:
         # (as-good pricing: the range is the as-good listings' own, not the weaker items' around them)
         pool = [l["chaos"] for l in (good or like)]
-        lo = min(pool + [price] + ([ceil] if ceil else []))
+        lo = min(pool + [out.get("suggested_chaos") or price] + ([ceil] if ceil else []))   # the shown price, not its raw figure
         hi = max(pool + [price])
         reasons.append("only %d comparable listing%s: somewhere between %s and %s" % (n, "" if n == 1 else "s", fmt(lo, rate), fmt(hi, rate)))
     if left_out:
