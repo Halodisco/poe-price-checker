@@ -19,7 +19,7 @@ Each part below is the code of one former file. THIS file is the one to edit: th
 """
 import os, subprocess, sys, types
 
-VERSION = "1.0.35"
+VERSION = "1.0.36"
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 _PARTS = {}
@@ -1703,6 +1703,7 @@ CLOSE = 0.2        # close match: at most this share worse AND at most this shar
 GOOD = 0.05        # as good as mine: at most this share worse overall (better by any amount) - the cheapest such sets the price
 FAR_BETTER = 0.5   # ...unless even the cheapest as-good one is this share better than mine: then it's only a roof
 UNDER_MAX = 1.5    # priced under a clearly better listing: its price / how much better it is, at most a third off (/ 1.5)
+EXTRA_CREDIT = 0.5  # a capping listing's extras (what mine lacks) count half; none if it is worse than mine on my stats
 ONE_SHORT = 0.25   # ...and a listing at most this share worse (one of my stats short) but much better overall can cap it
 CLOSE_TOL = 0.10   # a roll within 10% of mine counts as the same
 CLOSE_SPAN = 0.40  # ... and the difference counts in full once it is 50% apart
@@ -2170,9 +2171,16 @@ def _check(text, league, rate, me=""):
     # caps at its own price; one CLEARLY better (over CLOSE better overall) caps BELOW its price, by how much better it is, at most
     # a third off: a buyer takes the better one at the same price (your call, 2026-12-13; reviewer's replay: 15 of 44 as-good
     # prices change, e.g. Grim Knuckle 40 -> 25c, Torment Nock 7 -> 4c)
-    ratio = lambda l: 1 - l["worse"] + l["better"]
-    below = lambda l: l["chaos"] / min(UNDER_MAX, ratio(l)) if ("worse" in l and ratio(l) > 1 + CLOSE) else l["chaos"]
-    cap_at = lambda c: (below(c) if ratio(c) > 1 + CLOSE else c["chaos"] / min(1.0, max(0.5, ratio(c)))) if "worse" in c else c["chaos"]
+    ratio = lambda l: 1 - l["worse"] + l["better"]   # how much better overall (the box labels and source texts)
+    # ...but when a listing CAPS mine, what it has that mine doesn't (extra mods, a 3rd notable) counts half, and nothing at
+    # all if it is weaker than mine on my own stats: extras a buyer of mine may not want shouldn't drag my price down, and a
+    # weaker one caps ABOVE its price (reviewer, 2026-12-16: Grim Knuckle 5c from a ring 12% worse on its stats, close matches
+    # 20-40c; Honour Cut / Spirit Hope capped by clusters "100-190% better" from extra notables). A one-stat-short `over`
+    # listing is short by nature: its extras keep half credit.
+    over_ids = {id(l) for l in over}
+    pratio = lambda l: 1 - l["worse"] + (EXTRA_CREDIT * l["better"] if (l["worse"] <= GOOD or id(l) in over_ids) else 0)
+    below = lambda l: l["chaos"] / min(UNDER_MAX, pratio(l)) if ("worse" in l and pratio(l) > 1 + CLOSE) else l["chaos"]
+    cap_at = lambda c: (below(c) if pratio(c) > 1 + CLOSE else c["chaos"] / min(1.0, max(0.5, pratio(c)))) if "worse" in c else c["chaos"]
     cl = sorted(cl, key=cap_at)
     roof_under = None   # priced under a clearly better listing: the final rounding must stay under its price
 
@@ -2427,7 +2435,7 @@ def _check(text, league, rate, me=""):
         # ...and under every other listing that caps it too: rounding 13.3c up to 15c put it above an identical 14c item (review,
         # 2026-12-16). Each listing's limit: a clearly better one (incl. the one that sets the price) its listed price, which the
         # rounding must stay under; one about as good, or a bit weaker (raised for that), its cap_at, which it may reach.
-        lim = lambda l: (l["chaos"] - 1e-9) if ("worse" in l and ratio(l) > 1 + CLOSE) else cap_at(l)
+        lim = lambda l: (l["chaos"] - 1e-9) if ("worse" in l and pratio(l) > 1 + CLOSE) else cap_at(l)
         limits = [lim(l) for l in good + cl + [c for c in close if "worse" in c and not c.get("lacks_top")] + over]
         if near < roof_under and all(near <= x + 1e-9 for x in limits):
             out["suggested_chaos"] = out["fair_chaos"] = near
