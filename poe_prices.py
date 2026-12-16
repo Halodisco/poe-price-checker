@@ -19,7 +19,7 @@ Each part below is the code of one former file. THIS file is the one to edit: th
 """
 import os, subprocess, sys, types
 
-VERSION = "1.0.37"
+VERSION = "1.0.38"
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 _PARTS = {}
@@ -1260,6 +1260,10 @@ def key_stats(it, mods, role):
             continue
         if name == "life" and v < 30:
             wt = 0
+        if name in ("str", "dex", "int") and v is not None and not it["class"] in WEAPON_CLASSES:
+            # by how much: "+4 to all Attributes" counted as three full attribute stats (weight 6 of 35), so every ring without it
+            # came out 17% worse - Maelström Spiral, 2026-12-16: a 7c ring better on life / ES / everything was only a "close match"
+            wt = round(wt * min(1.0, v / ATTR_FULL), 2)
         if it["rarity"] == "Rare" and tot_tier.get(name):   # the best tier among the rolled mods behind this total
             full, wt = wt, round(wt * tier_factor(tot_tier[name]), 2)
             if full >= 3 > wt:
@@ -1707,6 +1711,8 @@ EXTRA_CREDIT = 0.5  # a capping listing's extras (what mine lacks) count half; n
 ONE_SHORT = 0.25   # ...and a listing at most this share worse (one of my stats short) but much better overall can cap it
 CLOSE_TOL = 0.10   # a roll within 10% of mine counts as the same
 CLOSE_SPAN = 0.40  # ... and the difference counts in full once it is 50% apart
+FILLER_SHORT = 0.5  # a listing short of one of my set-aside (filler) stats: that counts half against it
+ATTR_FULL = 30      # an attribute total counts in full from +30 (+4 to all attributes: about a seventh)
 
 
 def listing_item(item):
@@ -1769,8 +1775,9 @@ def stat_vector(it, mods, role):
         else:
             continue   # a cluster jewel's size / type: every search already asks for exactly mine
         old = vec.get(k)
+        is_key = any(e is x for x in keys)
         vec[k] = {"v": (old["v"] or 0) + (v or 0) if old else v, "w": max(old["w"], e["weight"]) if old else e["weight"],
-                  "top": bool(e.get("top")) or bool(old and old.get("top"))}
+                  "top": bool(e.get("top")) or bool(old and old.get("top")), "key": is_key or bool(old and old.get("key"))}
     return vec
 
 
@@ -1801,13 +1808,16 @@ def closeness(mine, theirs):
     worse = better = 0.0
     for k, s in mine.items():
         t = theirs.get(k)
+        # what mine has that was set aside as filler (not a key stat) counts half when the listing has less of it: a tier-7 life
+        # regen roll is not why anyone buys the ring (Maelström Spiral, 2026-12-16). Older vectors have no "key": counted in full.
+        lose = s["w"] * (FILLER_SHORT if s.get("key") is False else 1.0)
         if not t:
-            worse += s["w"]
+            worse += lose
         elif s["v"] and t["v"] is not None:
             d = (t["v"] - s["v"]) / abs(s["v"])
             part = min(1.0, max(0.0, abs(d) - CLOSE_TOL) / CLOSE_SPAN)
             if d < 0:
-                worse += s["w"] * part
+                worse += lose * part
             else:
                 better += s["w"] * part
     better += sum(t["w"] for k, t in theirs.items() if k not in mine)
