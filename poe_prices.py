@@ -19,7 +19,7 @@ Each part below is the code of one former file. THIS file is the one to edit: th
 """
 import os, subprocess, sys, types
 
-VERSION = "1.0.36"
+VERSION = "1.0.37"
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 _PARTS = {}
@@ -2900,12 +2900,36 @@ def _watch_add(entry):
 
 
 # ------------------------------------------------------------------------------------------------------------- 5. testing
-def track(max_searches=8, pause=40):   # 40 s: 8 searches over ~5 min, not 2.5 (your ~8 / 5 min limit)
+def searches_recently(seconds):
+    """Trade searches made in the last `seconds` by any of the programs (the shared rate record)."""
+    try:
+        base._rl_load()
+        st = base._rl.get("search") or {}
+        now = time.time()
+        return len([t for t in st.get("times", []) if now - t < seconds])
+    except Exception:
+        return 99   # unknown: count it as busy
+
+
+def track_due():
+    """How many watched searches are waiting to be re-run (see track)."""
+    try:
+        w = json.load(open(WATCH_PATH, encoding="utf-8"))
+    except Exception:
+        return 0
+    now = datetime.now()
+    return len([e for e in w if 1 <= (now - datetime.fromisoformat(e["time"])).days <= 14
+                and (not e.get("tracked") or (now - datetime.fromisoformat(e["tracked"])).days >= 1) and e.get("seen")])
+
+
+def track(max_searches=8, pause=40, quiet=False):   # 40 s: 8 searches over ~5 min, not 2.5 (your ~8 / 5 min limit)
     """Re-run watched searches (oldest first, checked 1-14 days ago, each at most once a day). Listings seen before that are gone now
-    were most likely bought: recorded with their price in engine_sales.jsonl. Paced; stops on any rate-limit message."""
+    were most likely bought: recorded with their price in engine_sales.jsonl. Paced; stops on any rate-limit message.
+    Returns how many searches it ran. The overlay runs it one search at a time in the background (see sales_loop)."""
     if not os.path.exists(WATCH_PATH):
-        print("nothing watched yet - price some items with the engine first")
-        return
+        if not quiet:
+            print("nothing watched yet - price some items with the engine first")
+        return 0
     w = json.load(open(WATCH_PATH, encoding="utf-8"))
     now = datetime.now()
     todo = [e for e in w if 1 <= (now - datetime.fromisoformat(e["time"])).days <= 14
@@ -2916,9 +2940,14 @@ def track(max_searches=8, pause=40):   # 40 s: 8 searches over ~5 min, not 2.5 (
         try:
             res = base.call("POST", "/api/trade/search/" + urllib.parse.quote(e["league"]), {"query": e["query"], "sort": {"price": "asc"}})
         except Exception as ex:
-            print("stopped:", ex)
+            if not quiet:
+                print("stopped:", ex)
             break
         live = set(res.get("result", []))
+        if res.get("total", 0) > len(res.get("result", [])):
+            # more listings than one search returns (100): one seen further down may just be off the end, not sold
+            top_live = max((s["chaos"] for s in e["seen"] if s["id"] in live), default=0)
+            live |= {s["id"] for s in e["seen"] if s["chaos"] > top_live}
         gone = [s for s in e["seen"] if s["id"] not in live]
         for s in gone:
             with open(SALES_PATH, "a", encoding="utf-8") as f:
@@ -2927,13 +2956,17 @@ def track(max_searches=8, pause=40):   # 40 s: 8 searches over ~5 min, not 2.5 (
         e["tracked"] = _now()
         changed[(e["time"], e["name"])] = e
         done += 1
-        print("%s: %d of the listings seen are gone" % (e["name"], len(gone)))
-        time.sleep(pause)
+        if not quiet:
+            print("%s: %d of the listings seen are gone" % (e["name"], len(gone)))
+        if pause and done < min(max_searches, len(todo)):
+            time.sleep(pause)
     # tracking takes minutes: read the list again and update only the entries tracked, so checks priced meanwhile are not lost
     with _locked(WATCH_PATH):
         w = json.load(open(WATCH_PATH, encoding="utf-8"))
         _write_json(WATCH_PATH, [changed.get((e["time"], e["name"]), e) for e in w])
-    print("tracked %d searches" % done)
+    if not quiet:
+        print("tracked %d searches" % done)
+    return done
 
 
 def evaluate():
@@ -3024,6 +3057,8 @@ DEFAULTS = {
     "auto_rate": True,                # look up today's chaos-per-divine rate from the trade site; the last rate read is saved and used if a lookup fails
     "rate_refresh_minutes": 30,
     "craft_advisor": False,           # after the price, check which bench crafts / 6-link upgrade are worth doing (about 40 s, extra searches)
+    "track_sales": True,              # in the background, re-run past checks' searches (1 every few minutes, only while you aren't checking)
+                                      # to see which listings sold: engine_sales.jsonl, scored with `eval`
 }
 
 BG, FG, DIM, GOLD, GREEN, WARN, LINE = "#161c26", "#d8dde6", "#8a94a6", "#e6c36a", "#7fd18b", "#e0a030", "#2c3647"
@@ -3322,6 +3357,8 @@ class App:
             threading.Thread(target=self.preload, daemon=True).start()
             if self.cfg.get("auto_rate") or self.auto_league:
                 threading.Thread(target=self.rate_loop, daemon=True).start()
+            if self.cfg.get("track_sales") and hasattr(self.checker, "track"):
+                threading.Thread(target=self.sales_loop, daemon=True).start()
             print("Ready. Hover over an item in game and press Ctrl+%s.  (Ctrl+C here to quit)" % self.cfg["hotkey"].upper())
         self.root.after(50, self.pump)
         try:
@@ -3356,6 +3393,29 @@ class App:
                 continue
             self.update_rate()
             time.sleep(max(5, float(self.cfg.get("rate_refresh_minutes", 30))) * 60)
+
+    SALES_GAP = 150    # one tracking search every 2.5 min at most: 2 per 5 min, leaving 6 of the ~8 for your own checks
+    SALES_QUIET = 120  # ...and only when no search (yours, the craft overlay's) ran in the last 2 minutes
+
+    def sales_loop(self):
+        """Find out which listings sold: past checks' searches re-run one at a time, only while you're not checking (see track).
+        Was a command nobody ran - no sales recorded from 2026-11-10 to 12-16 (reviewer)."""
+        time.sleep(180)   # let the start-up (stat list, rate, first checks) go first
+        told = False
+        while True:
+            try:
+                if self.busy or self.checker.searches_recently(self.SALES_QUIET):
+                    time.sleep(30)
+                    continue
+                if self.checker.track(max_searches=1, pause=0, quiet=True):
+                    if not told:
+                        print("Recording sales in the background (%d past checks to look at again)" % self.checker.track_due())
+                        told = True
+                    time.sleep(self.SALES_GAP)
+                else:
+                    time.sleep(1800)   # nothing due (or the search failed): look again in half an hour
+            except Exception:
+                time.sleep(1800)
 
     def update_rate(self):
         """Read today's chaos-per-divine rate. On failure the rate in use stays (the last one read, this run or an earlier one)."""
@@ -3723,9 +3783,10 @@ def main():
     if os.name != "nt" and not demo:
         sys.exit("This overlay needs Windows (it uses the Windows hotkey and keyboard functions).")
     ov.CONFIG_PATH = os.path.join(HERE, "poe_craft_config.json")
-    ov.DEFAULTS = dict(ov.DEFAULTS, hotkey="F", craft_advisor=True, auto_close_seconds=90)
+    ov.DEFAULTS = dict(ov.DEFAULTS, hotkey="F", craft_advisor=True, auto_close_seconds=90, track_sales=False)
     cfg = ov.load_config()
     cfg["craft_advisor"] = True
+    cfg["track_sales"] = False   # the price overlay records sales; two would search twice as often
     checker = None if demo else ov.load_checker(cfg)
     CraftApp(cfg, checker, demo).run()
 
