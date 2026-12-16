@@ -19,7 +19,7 @@ Each part below is the code of one former file. THIS file is the one to edit: th
 """
 import os, subprocess, sys, types
 
-VERSION = "1.0.31"
+VERSION = "1.0.32"
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 _PARTS = {}
@@ -2155,6 +2155,17 @@ def _check(text, league, rate, me=""):
         # the ceiling is the search's own listings: the close matches already set the price, so only items clearly BETTER than
         # mine cap it (ninth review, 2026-12-11)
         cl = [c for c in cl if not c.get("close")] if mine_vec else []   # no comparison: no cap
+        # ...and a clearly better item (a bit under mine on a stat, far better overall) from ANY of the searches, not only the
+        # ceiling's: a buyer takes it first (your report, 2026-12-16: Cataclysm Knell 30c, under a 40c as-good sceptre, while the
+        # wider search had one 48% better overall, a little short on one stat, for 2c)
+        if mine_vec:
+            have = {c["id"] for c in cl}
+            for group in [f[1] for f in found]:
+                for c in group:
+                    if ("worse" in c and c["id"] not in have and c["worse"] <= CLOSE and not c.get("lacks_top")
+                            and not c.get("close") and 1 - c["worse"] + c["better"] > 1 + CLOSE):
+                        cl.append(c)
+                        have.add(c["id"])
     # a capping item a bit WEAKER than mine caps at its price raised for that (18% weaker at 10c caps at ~12c); one about as good
     # caps at its own price; one CLEARLY better (over CLOSE better overall) caps BELOW its price, by how much better it is, at most
     # a third off: a buyer takes the better one at the same price (your call, 2026-12-13; reviewer's replay: 15 of 44 as-good
