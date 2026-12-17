@@ -19,7 +19,7 @@ Each part below is the code of one former file. THIS file is the one to edit: th
 """
 import os, subprocess, sys, types
 
-VERSION = "1.0.39"
+VERSION = "1.0.40"
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 _PARTS = {}
@@ -1732,7 +1732,8 @@ CLOSE = 0.2        # close match: at most this share worse AND at most this shar
 GOOD = 0.05        # as good as mine: at most this share worse overall (better by any amount) - the cheapest such sets the price
 FAR_BETTER = 0.5   # ...unless even the cheapest as-good one is this share better than mine: then it's only a roof
 UNDER_MAX = 1.5    # priced under a clearly better listing: its price / how much better it is, at most a third off (/ 1.5)
-CAP_WORSE = 0.10    # with as-good listings there, only listings at most this much weaker on my stats may cap below them
+CAP_WORSE = 0.11    # with as-good listings there, only listings at most this much weaker on my stats may cap below them
+                    # (0.10 -> 0.11, your call 2026-12-17: Rift Gyre 8c under a 10c as-good ring, while six 11% weaker were 1c)
 EXTRA_CREDIT = 0.5  # a capping listing's extras (what mine lacks) count half; none if it is worse than mine on my stats
 ONE_SHORT = 0.25   # ...and a listing at most this share worse (one of my stats short) but much better overall can cap it
 CLOSE_TOL = 0.10   # a roll within 10% of mine counts as the same
@@ -2273,10 +2274,11 @@ def _check(text, league, rate, me=""):
         n = len([l for l in over if l["chaos"] <= ceil])
         return "capped: %d much better overall (each short of one of your stats) %s listed for %s or less" % (n, "is" if n == 1 else "are", fmt(ceil, rate))
 
-    def cap_source(c, ceil):
+    def cap_source(c, ceil, pool=None):
+        # pool: the listings that may cap (clg when as-good ones exist), so the count matches the rows marked (review 1.0.39)
         if cap_at(c) < c["chaos"]:
             return "capped under a clearly better item listed for %s (about %d%% better than yours)" % (fmt(c["chaos"], rate), round((ratio(c) - 1) * 100))
-        return "capped: %d about as good or better are listed for %s or less" % (len([x for x in cl if cap_at(x) <= ceil]), fmt(ceil, rate))
+        return "capped: %d about as good or better are listed for %s or less" % (len([x for x in (cl if pool is None else pool) if cap_at(x) <= ceil]), fmt(ceil, rate))
     # the cheapest one caps it (was the 2nd cheapest, against fake-cheap listings): every search is instant buyout, so its price is
     # a real sale (your call, 2026-12-11)
     ceil = cap_at(cl[0]) if cl else None
@@ -2291,7 +2293,7 @@ def _check(text, league, rate, me=""):
         # the price: the cheapest listing as good as mine, as listed (mine is worth at most that). Not skipped however cheap:
         # every search is instant buyout, so it is a real sale anyone can make (your call, 2026-12-11)
         # (craft advice uses raw_low, the cheapest like yours as listed, against the cheapest crafted one: see raw_low above)
-        for l in like + ceiling + good:
+        for l in like + ceiling + good + cl:   # + cl: a weaker cap from the K-1 / K-2 searches is in none of the others (review 1.0.39)
             for k in ("used", "cap", "more_mods", "why"):
                 l.pop(k, None)
         use, capped, ceil = list(good), False, None
@@ -2318,7 +2320,7 @@ def _check(text, league, rate, me=""):
         if clg and cap_at(clg[0]) < price:
             price = typical = ceil = cap_at(clg[0])
             capped = True
-            source = cap_source(clg[0], ceil)
+            source = cap_source(clg[0], ceil, clg)
             roof_under = clg[0]["chaos"] if ceil < clg[0]["chaos"] else None
             for l in good:
                 l.pop("used", None)
@@ -2485,7 +2487,9 @@ def _check(text, league, rate, me=""):
                         it2, open_for(drop_least(used_keys, 1) if loose else used_keys, texts), "min" if new_flow else "like", widen,
                         need=(max(1, _need - 1) if loose else _need) if (new_flow and _need) else None)},
            # `track` takes a listing that disappeared as sold: only true for instant buyout (an in-person one goes when its seller logs off)
-           "_watch": {"query": watch_q, "seen": [{"id": l["id"], "chaos": l["chaos"]} for l in watch_seen[:10] if l.get("instant", True)]}}
+           # w / b: how each compared with mine, so `eval` can score the price only against listings close to mine
+           "_watch": {"query": watch_q, "seen": [dict({"id": l["id"], "chaos": l["chaos"]}, **({"w": l["worse"], "b": l["better"]} if "worse" in l else {}))
+                                                for l in watch_seen[:10] if l.get("instant", True)]}}
     if by_close:
         out["close"] = True
         out["summary"] = "%d listed close to yours on every stat that matters (rolls within about 10%%, nothing important extra or missing)" % len(close)
@@ -3024,7 +3028,8 @@ def track(max_searches=8, pause=40, quiet=False):   # 40 s: 8 searches over ~5 m
         gone = [s for s in e["seen"] if s["id"] not in live]
         for s in gone:
             with open(SALES_PATH, "a", encoding="utf-8") as f:
-                f.write(json.dumps({"time": _now(), "name": e["name"], "checked": e["time"], "predicted": e["price"], "gone_chaos": s["chaos"]}) + "\n")
+                f.write(json.dumps(dict({"time": _now(), "name": e["name"], "checked": e["time"], "predicted": e["price"], "gone_chaos": s["chaos"],
+                                         "id": s["id"][:10]}, **({"w": s["w"], "b": s["b"]} if "w" in s else {}))) + "\n")
         e["seen"] = [s for s in e["seen"] if s["id"] in live]
         e["tracked"] = _now()
         changed[(e["time"], e["name"])] = e
@@ -3051,20 +3056,63 @@ def evaluate():
     for l in open(SALES_PATH, encoding="utf-8"):
         r = json.loads(l)
         by[(r["name"], r["checked"])].append(r)
-    good = high = lowc = 0
-    ratios = []
-    for (name, checked), rs in by.items():
-        sold = statistics.median(r["gone_chaos"] for r in rs)
-        x = rs[0]["predicted"] / sold if sold else None
-        if x is None:
-            continue
-        ratios.append(x)
-        good += 0.7 <= x <= 1.3
-        high += x > 1.3
-        lowc += x < 0.7
-        print("%-28s engine %-8s gone at %-8s ratio %.2f" % (name[:28], rs[0]["predicted"], round(sold, 1), x))
-    if ratios:
-        print("items %d: within +-30%% %d, too high %d, too low %d, median ratio %.2f" % (len(ratios), good, high, lowc, statistics.median(ratios)))
+    # how each gone listing compared with mine: recorded with it since 1.0.40, else looked up in the price log (same check time,
+    # listing id prefix). Rows from before ids were recorded can't be matched: they count only in the "all" line.
+    cmp = {}
+    if os.path.exists(LOG_PATH):
+        for l in open(LOG_PATH, encoding="utf-8"):
+            try:
+                r = json.loads(l)
+            except ValueError:
+                continue
+            if r.get("fetched"):
+                cmp[(r.get("name"), r.get("time"))] = {f["i"]: (f.get("w"), f.get("b")) for f in r["fetched"] if "i" in f}
+
+    def close_value(r):
+        """The gone listing's price as a price for MY item, or None when it isn't close to mine. Uniques / no comparison
+        (no w): the search itself was "like yours", so the price as listed."""
+        if "id" not in r:
+            return None
+        if "w" in r:
+            w, b = r["w"], r["b"]
+        else:
+            m = cmp.get((r["name"], r["checked"]))
+            if m is None or r["id"] not in m:
+                return None   # not in the log: can't tell how it compared
+            w, b = m[r["id"]]
+        if w is None:
+            return r["gone_chaos"]
+        if w > CLOSE or b > CLOSE:
+            return None
+        return r["gone_chaos"] / max(0.5, 1 - w + b)   # 10% weaker at 9c: ~10c for mine
+
+    def score(rows_by, label, show):
+        good = high = lowc = 0
+        ratios = []
+        for (name, checked), rs in rows_by.items():
+            vals = [v for v in rs if v is not None]
+            if not vals:
+                continue
+            sold = statistics.median(vals)
+            pred = by[(name, checked)][0]["predicted"]
+            x = pred / sold if sold and pred is not None else None
+            if x is None:
+                continue
+            ratios.append(x)
+            good += 0.7 <= x <= 1.3
+            high += x > 1.3
+            lowc += x < 0.7
+            if show:
+                print("%-28s engine %-8s gone at %-8s ratio %.2f  (%d gone)" % (name[:28], pred, round(sold, 1), x, len(vals)))
+        if ratios:
+            print("%s - items %d: within +-30%% %d, too high %d, too low %d, median ratio %.2f"
+                  % (label, len(ratios), good, high, lowc, statistics.median(ratios)))
+        else:
+            print("%s - none yet" % label)
+
+    score({k: [r["gone_chaos"] for r in rs] for k, rs in by.items()}, "ALL gone listings (also far better / worse ones)", False)
+    print("\nonly gone listings CLOSE to yours (at most %d%% weaker / better), priced for your item:" % round(CLOSE * 100))
+    score({k: [close_value(r) for r in rs] for k, rs in by.items()}, "CLOSE gone listings", True)
 
 
 def pseudo_check(league):
