@@ -19,7 +19,7 @@ Each part below is the code of one former file. THIS file is the one to edit: th
 """
 import os, subprocess, sys, types
 
-VERSION = "1.0.38"
+VERSION = "1.0.39"
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 _PARTS = {}
@@ -1168,7 +1168,13 @@ def build_type(it, mods):
              "attack": worth(lambda k: R_ATTACK.search(k) and not R_MINION.search(k))}
         top = max(s, key=s.get)
         rest = max(v for k, v in s.items() if k != top)
-        return top if s[top] >= 5 and s[top] >= 2 * rest else None
+        if s[top] >= 5 and s[top] >= 2 * rest:
+            return top
+        # a minion weapon with a stray attack / spell roll: more minion mods (its implicit too - a Convoking Wand's) than attack and
+        # spell mods together (reviewer, 2026-12-17: Armageddon Song, 4 minion mods + attack speed + 2 spell mods, got no type, so
+        # its physical DPS stayed a key stat and the price came from wands a minion buyer doesn't want)
+        mn = len({m["group"] for m in mods if m["kind"] in ("explicit", "crafted", "implicit") and R_MINION.search(m["key"].lower())})
+        return "minion" if mn >= 2 and mn > n["spell"] + n["attack"] else None
     top = max(n, key=n.get)
     rest = max(v for k, v in n.items() if k != top)
     if n[top] >= 2 and n[top] >= 2 * rest + 1:
@@ -1550,6 +1556,23 @@ def jewel_min(e):
     return {"min": round(max(v - 2, v * 0.5), 2)}
 
 
+def unique_min(e):
+    """Uniques (your rule, 2026-12-16): a rolled stat counts as 'like mine' when it is at most 2 points below mine, with no upper
+    limit, in every search (also the ceiling). Daresso's Defiance with 89 life / 201% was priced 55c from copies with 81-86 life;
+    the window (+-20% of the roll range) let much lower rolls in. Small whole numbers (+1 gem level): at least mine. Decimals
+    (0.4% leech): at most 20% of the roll range (or 10%) below. Negative values keep the usual window."""
+    v = e["value"]
+    if v is None or v < 0:
+        return None
+    if abs(v - round(v)) > 1e-6:
+        rng = e.get("range")
+        drop = 0.2 * abs(rng[1] - rng[0]) if rng and rng[0] != rng[1] else 0.1 * v
+        return {"min": round(v - drop, 2)}
+    if v < 5:
+        return {"min": int(round(v))}
+    return {"min": int(round(v)) - 2}
+
+
 CEILING_SHARE = 0.9   # "about as good": totals / DPS / defences at least 90% of mine (Corruption Aegis: a better shield with 141 life vs
                       # my 152); a rolled stat at most 10% of its roll range below mine
 
@@ -1656,6 +1679,8 @@ def build(it, keys, mode, widen=1.0, need=None):
         lim = ceiling_min(e) if mode == "ceiling" else min_only(e) if mode == "min" else window(e, widen, it["rarity"] == "Unique")
         if mode != "ceiling" and is_jewel(it) and e["kind"] in ("mod", "total"):
             lim = jewel_min(e) or lim
+        if it["rarity"] == "Unique" and e["kind"] in ("mod", "total"):
+            lim = unique_min(e) or lim
         if e["kind"] == "enchant":   # a cluster jewel's size / type: exactly mine in every search
             lim = {"min": e["value"], "max": e["value"]} if e["value"] is not None else None
         elif e.get("open") and lim and "max" in lim:
@@ -1707,6 +1732,7 @@ CLOSE = 0.2        # close match: at most this share worse AND at most this shar
 GOOD = 0.05        # as good as mine: at most this share worse overall (better by any amount) - the cheapest such sets the price
 FAR_BETTER = 0.5   # ...unless even the cheapest as-good one is this share better than mine: then it's only a roof
 UNDER_MAX = 1.5    # priced under a clearly better listing: its price / how much better it is, at most a third off (/ 1.5)
+CAP_WORSE = 0.10    # with as-good listings there, only listings at most this much weaker on my stats may cap below them
 EXTRA_CREDIT = 0.5  # a capping listing's extras (what mine lacks) count half; none if it is worse than mine on my stats
 ONE_SHORT = 0.25   # ...and a listing at most this share worse (one of my stats short) but much better overall can cap it
 CLOSE_TOL = 0.10   # a roll within 10% of mine counts as the same
@@ -1796,6 +1822,30 @@ def lacks_top(mine, theirs):
         if s["v"] and t["v"] is not None and s["v"] > 0 and t["v"] < VETO_LOW * s["v"]:
             return True
     return False
+
+
+FEW_FAR = 20   # search A found at most this many, all far better than mine: also run "any K-1" (see _check)
+
+
+def all_far_better(it, mods, role, listings):
+    """True when every listing (with item lines) that compares is at least FAR_BETTER better than mine overall."""
+    try:
+        mine = stat_vector(it, mods, role)
+    except Exception:
+        return False
+    n = 0
+    for l in listings:
+        li = l.get("item")
+        if not li:
+            continue
+        try:
+            w, b = closeness(mine, stat_vector(listing_it(it, li), listing_mods(li), role))
+        except Exception:
+            continue
+        n += 1
+        if b - w < FAR_BETTER:
+            return False
+    return n > 0
 
 
 VETO_SHARE = 0.15   # a stat worth 15%+ of my item's weight...
@@ -1999,6 +2049,13 @@ def _check(text, league, rate, me=""):
             q = build(it, keys, "min", need=need)
             partial[id(q)] = need
             got = go(q, "any %d of the %d key stats%s" % (need, k_mods, " (always with %s)" % mod_keys[0]["label"] if need >= 2 else ""), enough=10)
+        # few found, and every one of them FAR better than mine (Pain Paw, 2026-12-17: gloves with both flat fire mods - 7 listed,
+        # 70c-970c, each 60-90% better; priced 50c, a third under the cheapest, while gloves like it without the minor flat fire
+        # sell for a few chaos): nothing near mine to compare with, so also look at "any K-1" (one extra search, only then)
+        if len(found) == 1 and k_mods >= 3 and 0 < got <= FEW_FAR and all_far_better(it, mods, role, found[0][1]):
+            q = build(it, keys, "min", need=k_mods - 1)
+            partial[id(q)] = k_mods - 1
+            go(q, "any %d of the %d key stats (all found were far better than yours)" % (k_mods - 1, k_mods), enough=10)
         frac_keys = [k for k in keys if k.get("fractured")]
         if not any(f[1] for f in found) and frac_keys:
             # still nothing for a fractured item: the same fractured mod (+ DPS / defences) is what a crafter compares
@@ -2032,6 +2089,8 @@ def _check(text, league, rate, me=""):
             if idx == 1 and found[0][0] == 0 and len(steps) > 2:
                 continue
             q = build(it, ks, "like", widen)
+            if any(f[5] == q for f in found):
+                continue   # "wider" changes nothing when every roll is "at most 2 below mine" (no window): no repeat search
             total, listings, sid = run(q, league, mine, rate, fetch=20, enough=10)
             trail.append("%d key stats%s: %d" % (len(ks), ", wider" if widen > 1 else "", total))
             found.append((total, listings, sid, widen, ks, q))
@@ -2252,23 +2311,27 @@ def _check(text, league, rate, me=""):
         # ...but never above a clearly better item listed for less: one a bit under mine on a stat or two (up to CLOSE) but far
         # better overall is not "as good" by GOOD, yet a buyer takes it first (bug hunt, 2026-12-11: Ancient Leer 5c, with four
         # such listed at 1-3c)
-        if cl and cap_at(cl[0]) < price:
-            price = typical = ceil = cap_at(cl[0])
+        # ...but with as-good listings there, only one at most CAP_WORSE weaker on my stats caps below them (reviewer, 2026-12-17:
+        # Armageddon Song 3c from a wand 17% weaker made up by extras, while the cheapest as good was 10c; Maelström Spiral 20c
+        # from one 24% weaker). Weaker ones still cap when nothing as good is listed (the block above).
+        clg = [c for c in cl if c.get("worse", 0) <= CAP_WORSE]
+        if clg and cap_at(clg[0]) < price:
+            price = typical = ceil = cap_at(clg[0])
             capped = True
-            source = cap_source(cl[0], ceil)
-            roof_under = cl[0]["chaos"] if ceil < cl[0]["chaos"] else None
+            source = cap_source(clg[0], ceil)
+            roof_under = clg[0]["chaos"] if ceil < clg[0]["chaos"] else None
             for l in good:
                 l.pop("used", None)
             setter.pop("match", None)   # it no longer sets the price (box label and log "g")
             setter["note"] = good_note(setter)
-            for c in cl:
+            for c in clg:
                 if cap_at(c) <= ceil:
                     c.pop("note", None)
                     c.update(cap=True, more_mods=True, why="about as good or better on the key stats")
         # ...nor above a close match listed for less: near-identical to mine, a little short on minor stats, raised for that
         # (your report, 2026-12-16: Gale Vessel 150c from one as-good jewel, while two with the same passives, enchant and both
         # notables, short only +8% res, were 20c)
-        near_close = sorted((l for l in close if "worse" in l and not l.get("lacks_top")), key=cap_at)
+        near_close = sorted((l for l in close if "worse" in l and l["worse"] <= CAP_WORSE and not l.get("lacks_top")), key=cap_at)
         if near_close and cap_at(near_close[0]) < price:
             price = typical = ceil = cap_at(near_close[0])
             capped, roof_under = True, None
