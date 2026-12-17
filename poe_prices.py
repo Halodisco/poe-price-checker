@@ -19,7 +19,7 @@ Each part below is the code of one former file. THIS file is the one to edit: th
 """
 import os, subprocess, sys, types
 
-VERSION = "1.0.40"
+VERSION = "1.0.41"
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 _PARTS = {}
@@ -1635,7 +1635,7 @@ def socketed_jewellery(it):
     return it["class"] in ("Rings", "Amulets") and it.get("sockets", 0) > 0 and it["rarity"] != "Unique"
 
 
-def build(it, keys, mode, widen=1.0, need=None):
+def build(it, keys, mode, widen=1.0, need=None, near=False):
     """Trade query. mode 'like': every key stat inside its window. mode 'ceiling': every key stat at least mine, no maximum.
     need=N: of the mod / total stats, any N inside their window are enough (weapon DPS, defences, enchants still required)."""
     # "securable" = instant buyout only (merchant tabs: a price anyone can buy at, no whisper), as Awakened PoE Trade does by default
@@ -1679,7 +1679,7 @@ def build(it, keys, mode, widen=1.0, need=None):
         lim = ceiling_min(e) if mode == "ceiling" else min_only(e) if mode == "min" else window(e, widen, it["rarity"] == "Unique")
         if mode != "ceiling" and is_jewel(it) and e["kind"] in ("mod", "total"):
             lim = jewel_min(e) or lim
-        if it["rarity"] == "Unique" and e["kind"] in ("mod", "total"):
+        if it["rarity"] == "Unique" and e["kind"] in ("mod", "total") and not near:   # near: the usual window (see _check)
             lim = unique_min(e) or lim
         if e["kind"] == "enchant":   # a cluster jewel's size / type: exactly mine in every search
             lim = {"min": e["value"], "max": e["value"]} if e["value"] is not None else None
@@ -1825,6 +1825,22 @@ def lacks_top(mine, theirs):
     return False
 
 
+WATCH_CLOSE = 15   # `track` watches up to this many listings, only ones CLOSE to mine (your call, 2026-12-17)
+
+
+def watch_list(found, watch_q, watch_seen):
+    """(query, listings) for `track` to re-check. Rares: ONLY listings close to mine (at most CLOSE worse and better) - a far
+    better item that sold says nothing about mine (your call, 2026-12-17) - from the search holding the most of them; none close:
+    nothing watched (and no tracking search spent on it). Uniques / no comparison: the "like yours" listings, as before."""
+    if not any("worse" in l for f in found for l in f[1]):
+        return watch_q, list(watch_seen[:10])
+    near = lambda ls: sorted((l for l in ls if "worse" in l and l["worse"] <= CLOSE and l["better"] <= CLOSE),
+                             key=lambda l: l["worse"] + l["better"])[:WATCH_CLOSE]
+    best = max(found, key=lambda f: len(near(f[1])))
+    return best[5], near(best[1])
+
+
+UNIQUE_THIN = 10  # a unique's tight search (rolls at most 2 below mine) found fewer: also search rolls near mine (see _check)
 FEW_FAR = 20   # search A found at most this many, all far better than mine: also run "any K-1" (see _check)
 
 
@@ -2098,12 +2114,26 @@ def _check(text, league, rate, me=""):
             if len(listings) >= MIN_LIKE:
                 break
         best = next((f for f in found if len(f[1]) >= MIN_LIKE), None) or next((f for f in found if len(f[1]) >= 3), None) or max(found, key=lambda f: len(f[1]))
+        # only a few copies have every roll at most 2 below mine: those are mostly asking prices of near-perfect copies, not what
+        # one sells for (Painseeker, 2026-12-17: 7 found, 10c / 33c / 243c..., priced 35c; 944 listed at 1c, copies with rolls
+        # near mine 1-2c). Also look at rolls NEAR mine (the usual window, one extra search, only then): the cheaper one prices it
+        near_used = False
+        if best is found[0] and 0 < best[0] < UNIQUE_THIN and keys:
+            qn = build(it, keys, "like", 1.0, near=True)
+            if qn != found[0][5]:
+                tn, ln, sn = run(qn, league, mine, rate, fetch=20, enough=10)
+                trail.append("rolls near yours (only %d with yours or better): %d" % (best[0], tn))
+                found.append((tn, ln, sn, 1.0, keys, qn))
+                mid = lambda ls: statistics.median(sorted(l["chaos"] for l in ls)[:3])
+                if len(ln) >= MIN_LIKE and mid(ln) < mid(best[1]):
+                    best, near_used = found[-1], True
         total, like, sid, widen, used_keys, like_q = best
         left_out = [e["label"] for e in keys if e not in used_keys]
         # the ceiling (copies at least as good on every roll) - not needed when there are no rolls to compare (fixed-line
         # uniques: the same search again) or the price already came from the tight search with every roll
-        # (tight found only 3-4: still checked against better copies - twelfth review)
-        if keys and not (best is found[0] and len(best[1]) >= MIN_LIKE):
+        # (tight found only 3-4: still checked against better copies - twelfth review). Not after "rolls near yours" either:
+        # the tight search already was the copies as good or better, and they are dearer
+        if keys and not near_used and not (best is found[0] and len(best[1]) >= MIN_LIKE):
             ceiling = run(build(it, keys, "ceiling"), league, mine, rate, fetch=10)[1]
         else:
             ceiling = []
@@ -2466,6 +2496,7 @@ def _check(text, league, rate, me=""):
     # the item's own price for craft advice: with craft_price, the price itself (the cheapest as good as mine), so both sides
     # are measured the same way; otherwise the cheapest like yours as listed
     like_base = price if (craft_price and good and price is not None) else raw_low
+    wq, wl = watch_list(found, watch_q, watch_seen)   # what `track` re-checks: rares only listings close to mine
     out = {"_fetched": fetched, "_keys": [e["label"] for e in keys],
            # for the box: each key stat with its tier, and whether it was searched (False = left out to find enough items)
            "stats": [(e["label"], e.get("tier"), any(e is u for u in used_keys)) for e in keys] +
@@ -2488,8 +2519,8 @@ def _check(text, league, rate, me=""):
                         need=(max(1, _need - 1) if loose else _need) if (new_flow and _need) else None)},
            # `track` takes a listing that disappeared as sold: only true for instant buyout (an in-person one goes when its seller logs off)
            # w / b: how each compared with mine, so `eval` can score the price only against listings close to mine
-           "_watch": {"query": watch_q, "seen": [dict({"id": l["id"], "chaos": l["chaos"]}, **({"w": l["worse"], "b": l["better"]} if "worse" in l else {}))
-                                                for l in watch_seen[:10] if l.get("instant", True)]}}
+           "_watch": {"query": wq, "seen": [dict({"id": l["id"], "chaos": l["chaos"]}, **({"w": l["worse"], "b": l["better"]} if "worse" in l else {}))
+                                             for l in wl if l.get("instant", True)]}}
     if by_close:
         out["close"] = True
         out["summary"] = "%d listed close to yours on every stat that matters (rolls within about 10%%, nothing important extra or missing)" % len(close)
