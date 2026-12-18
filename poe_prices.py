@@ -19,7 +19,7 @@ Each part below is the code of one former file. THIS file is the one to edit: th
 """
 import os, subprocess, sys, types
 
-VERSION = "1.0.43"
+VERSION = "1.0.44"
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 _PARTS = {}
@@ -3471,7 +3471,10 @@ def build_content(out, rate):
     tag = lambda l: unset(l["note"] if l.get("note") else "better: %s" % l.get("why", "more mods") if l.get("cap")
                      else "better: %s" % (l.get("why") or "more mods") if l.get("more_mods")
                      else "close match" if l.get("close")
-                     else "about %d%% weaker than yours" % l["weaker"] if l.get("weaker")
+                     # (your call, 2026-12-18) a listing worse than mine says so, the same way a better one does ("better: ...")
+                     else "worse: about %d%% weaker than yours" % l["weaker"] if l.get("weaker")
+                     else "worse: missing one of your stats" if l.get("lacks_top")
+                     else "worse: about %d%% weaker than yours" % round(l["worse"] * 100) if (l.get("worse") or 0) > 0.05
                      else "")   # (every search is instant buyout: no "in person" listings any more)
     # (price, age, tag, price colour): green = the 3 the price comes from; the tag says why a listing is different from mine
     c["rows"] = [(l["shown"] if l.get("shown") else fmt_price(l["chaos"], rate), ago(l.get("age_days", 0)), tag(l),
