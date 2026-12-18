@@ -19,7 +19,7 @@ Each part below is the code of one former file. THIS file is the one to edit: th
 """
 import os, subprocess, sys, types
 
-VERSION = "1.0.42"
+VERSION = "1.0.43"
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 _PARTS = {}
@@ -348,6 +348,10 @@ def parse_item(text):
     # states that change what a rare is worth to a crafter (a fractured mod can't be lost; mirrored / split ones can't be changed)
     for flag, line in (("fractured", "Fractured Item"), ("synthesised", "Synthesised Item"), ("mirrored", "Mirrored"), ("split", "Split")):
         it[flag] = line in lines
+    # "Synthesised Topaz Ring": the trade site knows the base as plain "Topaz Ring" plus its synthesised filter (the full name was
+    # refused with HTTP 400: Circle of Regret, 2026-12-18)
+    if it["base"].startswith("Synthesised "):
+        it["base"], it["synthesised"] = it["base"][len("Synthesised "):], True
     it["foulborn"] = it["rarity"] == "Unique" and it["name"].startswith("Foulborn ")
     if it["foulborn"]:
         it["name"] = it["name"][len("Foulborn "):]
@@ -1415,6 +1419,16 @@ def key_stats(it, mods, role):
                 continue  # a fixed line: every copy of this unique has it, nothing to compare
             else:
                 wt = max(wt, 4)
+                if not os.environ.get("UNIQUE_DROP_OLD"):
+                    # what a unique is bought for is its own rolls (Circle of Regret, 2026-12-18: a synthesised "minions have 7%
+                    # movement speed" was kept and both Herald of Thunder rolls were dropped first):
+                    # (only implicits: a unique's OWN minion rolls are what Violent Dead / Soulwrest are bought for)
+                    if m["kind"] == "implicit" and R_MINION.search(m["key"].lower()) and role != "minion":
+                        wt = 1      # a minion implicit (synthesis) on gear that isn't for minions: nobody pays for it
+                    elif m["kind"] == "implicit" and not it.get("synthesised"):
+                        wt = 3      # a base implicit (a dagger's crit): still searched, but dropped before the unique's own rolls
+                                    # (drop_first, see drop_least). A synthesis implicit keeps its weight: copies WITH it are what a
+                                    # synthesised unique is bought for (Circle of Regret A/B: without 8 life per hit 1c, with it 50c+)
         if it["base"].endswith("Cluster Jewel"):
             # a cluster jewel is bought for its notables; the small passives' extra "+18 to Evasion" is filler (Dusk Stone: the two
             # small extras weighed more than Hulking Corpses itself)
@@ -1427,6 +1441,8 @@ def key_stats(it, mods, role):
         entry = {"label": (fill(m["key"], [round(v)]) + " (both lines)" if summed else fill(m["key"], m["vals"])) + (low_tier if wt < 3 else ""),
                  "ids": ids, "value": v, "quality": None if summed else m["quality"],
                  "range": rng, "weight": wt, "kind": "mod", "special": m["special"], "tier": m.get("tier") if m["kind"] == "explicit" else None,
+                 "drop_first": bool(it["rarity"] == "Unique" and m["kind"] == "implicit" and not m["special"]
+                                    and not it.get("synthesised") and not os.environ.get("UNIQUE_DROP_OLD")),
                  # a top-tier (1-2) roll of a stat that matters: a listing WITHOUT it can't be a close match, even when it was left
                  # out of the search (Cataclysm Road: T1 92.6 life regen, 1c from boots with no regen at all; Awakened: 10c)
                  # ...a ROLL: a fixed one-tier mod ("Remove Ignite and Burning when you use a Flask", always "tier 1") isn't a top roll
@@ -1667,7 +1683,8 @@ def drop_least(keys, n):
             break
         # the least important goes first, by the same score the key stats are ranked with: weight, adjusted for the roll. (By
         # weight alone a bottom-tier 11% crit chance was kept and a maximum-roll 30% poison damage was dropped: Death Bane.)
-        out.pop(min(drop, key=lambda j: (score(out[j]), -j)))
+        # ...a unique's implicits before its own rolls (Circle of Regret, 2026-12-18)
+        out.pop(min(drop, key=lambda j: (not out[j].get("drop_first"), score(out[j]), -j)))
     return out
 
 
@@ -1692,6 +1709,9 @@ def build(it, keys, mode, widen=1.0, need=None, near=False, also=None):
         q["name"], q["type"] = it["name"], it["base"]
         # a Foulborn copy has different mods from the normal one: compare each only with its own kind
         q["filters"]["misc_filters"]["filters"]["mutated"] = {"option": "true" if it.get("foulborn") else "false"}
+        if it.get("synthesised"):
+            # a synthesised copy carries its synthesis implicits: compare only with other synthesised copies
+            q["filters"]["misc_filters"]["filters"]["synthesised_item"] = {"option": "true"}
     else:
         # compared only with items in the same state, as Awakened PoE Trade does: fractured / synthesised items sell for more to
         # crafters, so with them in the results a plain rare looked worth more than it is
@@ -2426,7 +2446,7 @@ def _check(text, league, rate, me=""):
             source = "the cheapest listed as good as yours or better"
         for l in good:
             l["note"] = good_note(l)
-        setter.update(used=True, match=True, note=good_note(setter) + ": sets the price")
+        setter.update(used=True, match=True, note=good_note(setter))
         # ...but never above a clearly better item listed for less: one a bit under mine on a stat or two (up to CLOSE) but far
         # better overall is not "as good" by GOOD, yet a buyer takes it first (bug hunt, 2026-12-11: Ancient Leer 5c, with four
         # such listed at 1-3c)
@@ -2465,7 +2485,7 @@ def _check(text, league, rate, me=""):
             # (a note, not "why": the box puts "better:" before a cap row's why, and these are a little WEAKER - review 2026-12-16)
             for l in near_close:
                 if cap_at(l) <= ceil:
-                    l.update(cap=True, note="close match, listed for less" + (": sets the price" if l is near_close[0] else ""))
+                    l.update(cap=True, note="close match, listed for less")
         if over and below(over_setter) < price:
             # (see `over` above) the as-good listings are all far stronger than mine: one much better overall, short of one of my
             # stats, listed for less, caps it
@@ -2655,7 +2675,7 @@ def _check(text, league, rate, me=""):
             l["note"] = good_note(l)
         jl.update(used=True, match=True, note=(("higher rolls than yours, at 1c: yours can't go lower" if jp >= jl["chaos"] else
                                                 "higher rolls than yours: yours is priced one step under it") if jl.get("higher")
-                                               else "the same stats as yours: sets the price"))
+                                               else "the same stats as yours"))
         use, capped, roof_under = [jl], False, None
     out["source"] = source
     out["cheapest_chaos"] = like[0]["chaos"] if like else None
@@ -3309,7 +3329,7 @@ Test the look without the game:  python poe_overlay.py --demo
 
 Settings are in poe_overlay_config.json (created next to this file on first run).
 """
-import ctypes, importlib.util, json, math, os, queue, sys, threading, time, webbrowser
+import ctypes, importlib.util, json, math, os, queue, re, sys, threading, time, webbrowser
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 CONFIG_PATH = os.path.join(HERE, "poe_overlay_config.json")
@@ -3445,7 +3465,10 @@ def build_content(out, rate):
                   key=lambda l: l["chaos"])
     # for the gauge: each listing's price and kind (green = the 3 the price comes from)
     c["strip"] = [(l["chaos"], GOLD if l.get("cap") else GREEN if l.get("used") else (WARN if l.get("more_mods") else DIM)) for l in rows]
-    tag = lambda l: (l["note"] if l.get("note") else "better: %s" % l.get("why", "more mods") if l.get("cap")
+    # no "sets the price" / "yours is priced under it" wording in the box (your call, 2026-12-18): the row says what the listing
+    # is, not what it did to the price (the log keeps the full note)
+    unset = lambda s: re.sub(r"(:\s*)?(it )?sets the price|:\s*yours (is priced one step under it|can't go lower|goes under it)", "", s).strip(" :,")
+    tag = lambda l: unset(l["note"] if l.get("note") else "better: %s" % l.get("why", "more mods") if l.get("cap")
                      else "better: %s" % (l.get("why") or "more mods") if l.get("more_mods")
                      else "close match" if l.get("close")
                      else "about %d%% weaker than yours" % l["weaker"] if l.get("weaker")
