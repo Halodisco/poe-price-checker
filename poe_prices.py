@@ -19,7 +19,7 @@ Each part below is the code of one former file. THIS file is the one to edit: th
 """
 import os, subprocess, sys, types
 
-VERSION = "1.0.41"
+VERSION = "1.0.42"
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 _PARTS = {}
@@ -970,7 +970,9 @@ def parse_mods(text):
     mods, kind, tier, affix, special, adv, head_frac = [], None, None, None, False, False, False
     group = 0   # one number per mod: a hybrid mod's two lines ("54% physical damage" + "123 accuracy") share it
     for raw in text.splitlines():
-        l = raw.strip()
+        # the game puts an invisible zero-width space in some skill names ("Grants Level 22 \u200bRallying Cry"): the trade stat
+        # has none, so the mod was "no trade stat" and never searched (Brimstone Buckle, 2026-12-18)
+        l = raw.replace("\u200b", "").strip()
         if not l or l.startswith("("):
             continue
         if l.startswith("--"):
@@ -1232,10 +1234,18 @@ SKILL_MOD = re.compile(r"^grants level # .+ skill$|^trigger level # .+ when |^cu
                        r"|^socketed gems are supported by level # ")   # Pandemonium Mitts: two Elder supports ranked under 39 life
 
 
+# niche jewel mods nobody pays for (Rapture Creed, 2026-12-18: "cast speed while holding a shield" weighed like cast speed, so a
+# 1c jewel of shield / totem / shock mods found no match and was priced "at least 5c / 95c" from jewels with other mods)
+JEWEL_NICHE = re.compile(r"while holding a shield|while wielding a staff|^totems gain|totem life|^#% chance to (shock|freeze|ignite)$"
+                         r"|(shock|freeze|chill|ignite) duration on enemies|effect of chill on you")
+
+
 def mod_weight(it, key, value):
     k = key.lower()
     if base.is_filler(key, value, it["class"]):
         return 0
+    if is_jewel(it) and JEWEL_NICHE.search(k):
+        return 1
     for rx, w in MOD_W:
         if rx.search(k):
             return w
@@ -1316,7 +1326,22 @@ def key_stats(it, mods, role):
             if cand and max(cand)[0] >= 3:
                 chosen.add(max(cand)[1])
         it["frac_ids"], it["frac_junk"] = chosen, not chosen
+    # a skill / socketed-support mod's other line ("Socketed Gems are Supported by Level 18 Volley" + "19% increased Projectile
+    # Speed") always comes with it: every item with that mod has it, so it isn't a second key stat. Counted twice it made a wand
+    # without a separate projectile speed suffix look ~20% worse (Armageddon Barb, 2026-12-18: 100c from 1 listing, 37 set aside)
+    skill_groups = {m["group"] for m in mods if it["rarity"] == "Rare" and m["kind"] == "explicit" and SKILL_MOD.search(m["key"].lower())}
+    part_of_skill = lambda m: (m["group"] in skill_groups and m["kind"] == "explicit" and not SKILL_MOD.search(m["key"].lower())
+                               and m["key"] not in in_total)
+    # the trade site adds same-stat lines into one number (Volley's 19% + a 32% suffix = 51% projectile speed on every listing):
+    # a separate mod of the same stat is compared at that sum, not at its own 32
+    skill_extra = {}
     for m in mods:
+        if part_of_skill(m) and m["vals"]:
+            skill_extra[m["key"]] = skill_extra.get(m["key"], 0) + sum(m["vals"]) / len(m["vals"])
+    for m in mods:
+        if part_of_skill(m):
+            ignored.append({"label": fill(m["key"], m["vals"]) + " (part of the skill / support mod)", "weight": 0})
+            continue
         frac, fids = False, None
         if it["rarity"] == "Rare" and m.get("fractured") and it.get("frac_ids"):
             fids, fmask, fsign = stat_ids(it, m["key"], "fractured")
@@ -1362,6 +1387,8 @@ def key_stats(it, mods, role):
         if sign < 0:
             vals = []
         v = sum(vals) / len(vals) if vals else None
+        if v is not None and m["kind"] == "explicit" and m["group"] not in skill_groups and skill_extra.get(m["key"]):
+            v += skill_extra[m["key"]]   # compared as the site's sum (see skill_extra)
         wt = mod_weight(it, m["key"], v)
         low_tier = ""
         if it["rarity"] == "Rare" and m["kind"] == "explicit" and m.get("tier"):
@@ -1396,11 +1423,18 @@ def key_stats(it, mods, role):
                 wt = max(wt, 10)
             elif kl.startswith("added small passive skills also grant"):
                 wt = min(wt, 0.75)   # two of them missing = ~12% worse: a jewel with the same notables stays a close match
-        entry = {"label": fill(m["key"], m["vals"]) + (low_tier if wt < 3 else ""), "ids": ids, "value": v, "quality": m["quality"],
+        summed = m["kind"] == "explicit" and m["group"] not in skill_groups and skill_extra.get(m["key"]) and v is not None
+        entry = {"label": (fill(m["key"], [round(v)]) + " (both lines)" if summed else fill(m["key"], m["vals"])) + (low_tier if wt < 3 else ""),
+                 "ids": ids, "value": v, "quality": None if summed else m["quality"],
                  "range": rng, "weight": wt, "kind": "mod", "special": m["special"], "tier": m.get("tier") if m["kind"] == "explicit" else None,
                  # a top-tier (1-2) roll of a stat that matters: a listing WITHOUT it can't be a close match, even when it was left
                  # out of the search (Cataclysm Road: T1 92.6 life regen, 1c from boots with no regen at all; Awakened: 10c)
-                 "top": bool(it["rarity"] == "Rare" and m["kind"] == "explicit" and m.get("tier") and m["tier"] <= 2 and wt >= 3)}
+                 # ...a ROLL: a fixed one-tier mod ("Remove Ignite and Burning when you use a Flask", always "tier 1") isn't a top roll
+                 # (Brimstone Buckle, 2026-12-18: 10,000 similar belts at 1c without it could not count, so one at 90c set 70c)
+                 # ...and not on a jewel: jewel mods have 1-2 tiers, so every one is "tier 1" and every listing was "missing one of
+                 # your important stats" (Rapture Creed, 2026-12-18: a 1c jewel priced "at least 95c" from jewels with other mods)
+                 "top": bool(it["rarity"] == "Rare" and m["kind"] == "explicit" and m.get("tier") and m["tier"] <= 2 and wt >= 3
+                             and rng and rng[0] != rng[1] and not is_jewel(it))}
         (keys if wt >= 3 else ignored).append(entry)
     # weapon DPS only matters to attack builds: a minion or spell wand / sceptre isn't bought for it (Storm Scratch, a minion wand:
     # "physical DPS 88" was a key that is never dropped, so only minion wands with similar physical damage were compared)
@@ -1548,12 +1582,13 @@ def jewel_min(e):
     """Jewels (your rule, 2026-11-12): a stat counts as 'like mine' when it is at most 2 points below mine, with no upper limit.
     Jewel rolls are small numbers, so the usual window (a share of the roll range) matched almost nothing: Bramble Spark found one
     listing, at 100 divine, where this finds 134 from 1c."""
+    # your rule, 2026-12-18: each stat at least MINE (was up to 2 below)
     v = e["value"]
     if v is None or v <= 0:
         return None
     if abs(v - round(v)) < 1e-6:
-        return {"min": max(1, int(round(v)) - 2)}
-    return {"min": round(max(v - 2, v * 0.5), 2)}
+        return {"min": int(round(v))}
+    return {"min": round(v, 2)}
 
 
 def unique_min(e):
@@ -1603,11 +1638,21 @@ def min_only(e):
     v = e["value"]
     if v is None:
         return None
+    # your rules, 2026-12-18: total elemental res at most 5 below mine (84 was searched from 70), and movement speed exactly mine
+    # or more (30 -> 30, 35 -> 35: buyers pay more for each step)
+    if e.get("kind") == "total" and e.get("name") == "eleres" and v > 0:
+        return {"min": int(math.floor(max(v - 5, v * MIN_SHARE) + 1e-9))}
+    if e.get("kind") == "total" and e.get("name") == "movespeed" and v > 0:
+        return {"min": int(math.floor(v + 1e-9))}
     dec = abs(v - round(v)) > 1e-6
     if not dec and abs(v) < 5:
         return {"min": int(v)}
     rng = e.get("range")
     x = v - (1 - MIN_SHARE) * abs(rng[1] - rng[0]) if rng and rng[0] != rng[1] else v * MIN_SHARE
+    if e.get("kind") in ("mod", "total") and v > 0:
+        # your rule, 2026-12-18: a rare's stat at most 5 points below mine (89 life searched from 75 let much weaker items in).
+        # Weapon DPS and armour / evasion / ES (hundreds) keep the share above: 5 of 800 would match nothing.
+        x = max(x, v - 5)
     return {"min": round(x, 2) if dec else int(math.floor(x + 1e-9))}
 
 
@@ -1635,7 +1680,7 @@ def socketed_jewellery(it):
     return it["class"] in ("Rings", "Amulets") and it.get("sockets", 0) > 0 and it["rarity"] != "Unique"
 
 
-def build(it, keys, mode, widen=1.0, need=None, near=False):
+def build(it, keys, mode, widen=1.0, need=None, near=False, also=None):
     """Trade query. mode 'like': every key stat inside its window. mode 'ceiling': every key stat at least mine, no maximum.
     need=N: of the mod / total stats, any N inside their window are enough (weapon DPS, defences, enchants still required)."""
     # "securable" = instant buyout only (merchant tabs: a price anyone can buy at, no whisper), as Awakened PoE Trade does by default
@@ -1698,7 +1743,7 @@ def build(it, keys, mode, widen=1.0, need=None, near=False):
             f = [{"id": i, "value": lim} if lim else {"id": i} for i in e["ids"]]
             if e.get("options"):   # a choice stat: the stat id with the number of the choice
                 f = [{"id": i, "value": {"option": o}} for i, o in zip(e["ids"], e["options"])]
-            if e.get("fractured") or e.get("must") or e["kind"] == "enchant" or e is top_key:
+            if e.get("fractured") or e.get("must") or e["kind"] == "enchant" or e is top_key or (also is not None and e is also):
                 # the fractured mod / an anoint / a cluster jewel's size and type: required in every search, also "any N of"
                 must.append(f)
                 continue
@@ -1710,7 +1755,8 @@ def build(it, keys, mode, widen=1.0, need=None, near=False):
     if need is not None and q["stats"]:
         # one "count" group: an item matching any `need` of them is returned (a stat under several ids still counts once,
         # since an item carries only one of those ids)
-        q["stats"] = [{"type": "count", "value": {"min": need - (1 if top_key is not None else 0)}, "filters": [f for g in q["stats"] for f in g["filters"]]}]
+        held = (1 if top_key is not None else 0) + (1 if also is not None and also is not top_key and any(also is e for e in keys) else 0)
+        q["stats"] = [{"type": "count", "value": {"min": max(1, need - held)}, "filters": [f for g in q["stats"] for f in g["filters"]]}]
     for f in must:
         q["stats"].append({"type": "and", "filters": f} if len(f) == 1 else {"type": "count", "value": {"min": 1}, "filters": f})
     if wf:
@@ -1808,21 +1854,26 @@ def stat_vector(it, mods, role):
     return vec
 
 
-def lacks_top(mine, theirs):
-    """True when the listing lacks one of my stats that matters a lot: not a close match, and it can't cap my price.
-    "Matters a lot" = a top-tier (1-2) mod (see "top" in key_stats), or a stat worth at least VETO_SHARE of my item's weight;
-    "lacks" = doesn't have it, or under VETO_LOW of mine. Adding it up dilutes one missing big stat across the rest (Cataclysm Road:
-    boots with no life regen at all came out only 10% worse) - eighth review, 2026-12-11."""
+def missing_top(mine, theirs):
+    """The first of my stats that matters a lot which the listing lacks (its stat_vector key), or None. See lacks_top."""
     total = sum(s["w"] for s in mine.values()) or 1.0
     for k, s in mine.items():
         if not (s.get("top") or s["w"] >= VETO_SHARE * total):
             continue
         t = theirs.get(k)
         if not t:
-            return True
+            return k
         if s["v"] and t["v"] is not None and s["v"] > 0 and t["v"] < VETO_LOW * s["v"]:
-            return True
-    return False
+            return k
+    return None
+
+
+def lacks_top(mine, theirs):
+    """True when the listing lacks one of my stats that matters a lot: not a close match, and it can't cap my price.
+    "Matters a lot" = a top-tier (1-2) mod (see "top" in key_stats), or a stat worth at least VETO_SHARE of my item's weight;
+    "lacks" = doesn't have it, or under VETO_LOW of mine. Adding it up dilutes one missing big stat across the rest (Cataclysm Road:
+    boots with no life regen at all came out only 10% worse) - eighth review, 2026-12-11."""
+    return missing_top(mine, theirs) is not None
 
 
 WATCH_CLOSE = 15   # `track` watches up to this many listings, only ones CLOSE to mine (your call, 2026-12-17)
@@ -1911,9 +1962,21 @@ def judge(pool):
     full = [l for l in pool if not l.get("lacks_top")]
     weak = [l for l in pool if l.get("lacks_top")]
     if weak and not [l for l in full if l["ratio"] < 1 + CLOSE]:
-        lows = sorted(weak, key=lambda l: l["chaos"])[:3]
+        # each group of weaker items (the same stat of mine missing) says "at least its price": the best-priced group says the
+        # most. The cheapest of all was the group missing my most-wanted stat (Corpse Urge, 2026-12-18: boots without the Shaper
+        # ailment avoidance at 1c set "at least 1c", while ones with it, missing only the life regen, start at 10c). A group needs
+        # 3 listings to count unless it is the only one (one odd listing is no floor).
+        groups = {}
+        for l in sorted(weak, key=lambda l: l["chaos"]):
+            groups.setdefault(l.get("lacks"), []).append(l)
+        # The floor is that group's CHEAPEST (was the middle of its 3 cheapest: 10c / 60c / 70c said "at least 60c" while one
+        # like it sold for 10c - your rule: no skipping a cheap listing).
+        cand = [g[:3] for g in groups.values() if len(g) >= 3]
+        # no group of 3: the cheapest of all of them (reviewer, 2026-12-18: a single 300c listing missing another stat set
+        # "at least 300c" next to 1c / 2c ones)
+        lows = max(cand, key=lambda g: (g[0]["chaos"], len(g))) if cand else sorted(weak, key=lambda l: l["chaos"])[:3]
         better = sorted([l for l in full if l["worse"] <= CLOSE], key=lambda l: l["chaos"])
-        floor = statistics.median(l["chaos"] for l in lows)
+        floor = lows[0]["chaos"]
         if better and better[0]["chaos"] < floor:
             # a clearly better item listed for LESS than the weaker ones: mine is worth at most that - "at least 50c" next to
             # "a better one for 20c" contradicted itself (eleventh review, 2026-12-11)
@@ -2073,6 +2136,26 @@ def _check(text, league, rate, me=""):
             q = build(it, keys, "min", need=k_mods - 1)
             partial[id(q)] = k_mods - 1
             go(q, "any %d of the %d key stats (all found were far better than yours)" % (k_mods - 1, k_mods), enough=10)
+        # "any K-1" found plenty, but every one fetched (the cheapest) lacks the SAME important stat of mine: they are the weaker
+        # group, and the ones missing something else never got fetched (Corpse Urge, 2026-12-18: 972 boots, the 10 cheapest all
+        # without the Shaper ailment avoidance at 1c; with it, missing the regen, from 10c). One more search with that stat required.
+        if len(found) >= 2 and partial.get(id(found[-1][5])) == k_mods - 1 and found[-1][0] > len(found[-1][1]) and k_mods >= 3:
+            try:
+                mv = stat_vector(it, mods, role)
+                miss = set()
+                for l in found[-1][1]:
+                    li = l.get("item")
+                    if li:
+                        miss.add(missing_top(mv, stat_vector(listing_it(it, li), listing_mods(li), role)))
+                x = miss.pop() if len(miss) == 1 else None
+                req = next((k for k in mod_keys[1:] if x and ((k["kind"] == "total" and x == ("total", k.get("name")))
+                            or (k["kind"] == "mod" and x == ("mod", k["ids"][0].split("stat_")[-1])))), None)
+            except Exception:
+                req = None
+            if req is not None:
+                q = build(it, keys, "min", need=k_mods - 1, also=req)
+                partial[id(q)] = k_mods - 1
+                go(q, "any %d of the %d key stats (always with %s and %s)" % (k_mods - 1, k_mods, mod_keys[0]["label"], req["label"]), enough=10)
         frac_keys = [k for k in keys if k.get("fractured")]
         if not any(f[1] for f in found) and frac_keys:
             # still nothing for a fractured item: the same fractured mod (+ DPS / defences) is what a crafter compares
@@ -2153,7 +2236,11 @@ def _check(text, league, rate, me=""):
             try:
                 their_vec = stat_vector(listing_it(it, li), listing_mods(li), role)
                 l["worse"], l["better"] = closeness(mine_vec, their_vec)
-                l["lacks_top"] = lacks_top(mine_vec, their_vec)
+                # any of my key stats rolled higher on it (jewels: then mine is priced under it - see below)
+                l["higher"] = any(s.get("key") and s["v"] is not None and (their_vec.get(k) or {}).get("v") is not None
+                                  and their_vec[k]["v"] > s["v"] + 1e-6 for k, s in mine_vec.items())
+                l["lacks"] = missing_top(mine_vec, their_vec)
+                l["lacks_top"] = l["lacks"] is not None
             except Exception:
                 continue
             if l["worse"] <= CLOSE and l["better"] <= CLOSE and not l["lacks_top"] and l["id"] not in seen_ids:
@@ -2547,6 +2634,29 @@ def _check(text, league, rate, me=""):
         limits = [lim(l) for l in good + cl + [c for c in close if "worse" in c and not c.get("lacks_top")] + over]
         if near < roof_under and all(near <= x + 1e-9 for x in limits):
             out["suggested_chaos"] = out["fair_chaos"] = near
+    if is_jewel(it) and good and not judged:
+        # jewels (your rule, 2026-12-18): one with exactly my stats -> the cheapest of those, as listed; one with a higher % on any
+        # of my stats -> one price step under it. Mine = the lowest of those.
+        # Jewels with higher rolls that are a little short elsewhere (the caps: cl / over / close) count too, so an exact match
+        # can't lift the price back above one of them (reviewer, 2026-12-18). Caps from weaker jewels may be overruled.
+        step = lambda c: base.tidy(c - 1e-6, rate, down=True) if c > 1 else c
+        hi = [c for c in cl + over + close if "worse" in c and c.get("higher") and not c.get("lacks_top")]
+        pool = list({id(l): l for l in list(good) + hi}.values())
+        cand = [(step(l["chaos"]) if l.get("higher") else l["chaos"], l) for l in pool]
+        jp, jl = min(cand, key=lambda x: (x[0], not x[1].get("higher")))
+        out["suggested_chaos"] = out["fair_chaos"] = jp
+        source = ("under a jewel with higher rolls listed for %s" % fmt(jl["chaos"], rate)) if jl.get("higher") else \
+            "the cheapest jewel with the same stats as yours"
+        # the box rows / log flags: only the jewel that sets the price is marked (reviewer, 2026-12-18)
+        for l in like + ceiling + good + cl + over + close:
+            for k in ("used", "match", "cap", "more_mods", "why"):
+                l.pop(k, None)
+        for l in good:
+            l["note"] = good_note(l)
+        jl.update(used=True, match=True, note=(("higher rolls than yours, at 1c: yours can't go lower" if jp >= jl["chaos"] else
+                                                "higher rolls than yours: yours is priced one step under it") if jl.get("higher")
+                                               else "the same stats as yours: sets the price"))
+        use, capped, roof_under = [jl], False, None
     out["source"] = source
     out["cheapest_chaos"] = like[0]["chaos"] if like else None
     # Low confidence, each with its reason: few comparables; key stats left out (the comparables are then WORSE items, so the price
@@ -2864,8 +2974,11 @@ def viscera_check(text, league, rate, me=""):
     if not pick:
         out["suggested_chaos"] = None
         return out
-    top3 = [l["chaos"] for l in pick[:3]]
-    out["suggested_chaos"] = round(sorted(top3)[len(top3) // 2], 2)
+    # the cheapest with my roll (the search only finds my roll or up to VISCERA_STEP better): every listing is instant buyout, so a
+    # buyer takes it before mine (your report, 2026-12-17: 90c - the middle of 80 / 90 / 90 - while one at 14% was 80c)
+    for l in pick[1:3]:
+        l.pop("used", None)
+    out["suggested_chaos"] = round(pick[0]["chaos"], 2)
     # a BETTER roll listed for less caps mine (Calcified Leg 47%: 1c, while 48% sold for 0.11c)
     better = [l for l in listings if my is not None and l["roll"] is not None and l["roll"] > my + 0.5]
     capped = bool(better) and better[0]["chaos"] < out["suggested_chaos"]
@@ -2880,8 +2993,8 @@ def viscera_check(text, league, rate, me=""):
             by_roll.setdefault(l["roll"], []).append(l["chaos"])
     out["notes"] = "cheapest per roll: " + ", ".join("%g%%: %s (%d)" % (r, fmt(min(cs), rate) if min(cs) >= 1 else "%.2gc" % min(cs), len(cs))
                                                     for r, cs in sorted(by_roll.items())) if by_roll else ""
-    out["source"] = ("a better roll is listed for this" if capped else "same roll as yours" if pick is same
-                     else "rolls up to +%d above yours (fewer than 2 at yours)" % VISCERA_STEP)
+    out["source"] = ("a better roll is listed for this" if capped else "the cheapest with your roll" if pick is same
+                     else "the cheapest with your roll or up to +%d above (fewer than 2 at yours)" % VISCERA_STEP)
     out["confidence"] = "High" if len(same) >= 5 else "Medium" if len(same) >= 2 else "Low"
     out["low_conf"] = "" if len(same) >= 2 else "fewer than 2 listed with exactly your roll"
     return out
