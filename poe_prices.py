@@ -19,7 +19,7 @@ Each part below is the code of one former file. THIS file is the one to edit: th
 """
 import os, subprocess, sys, types
 
-VERSION = "1.0.44"
+VERSION = "1.0.45"
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 _PARTS = {}
@@ -434,9 +434,16 @@ ACCURACY_CLASSES = {"Gloves", "Daggers"} | ATTACK_ONLY
 HIGH_ACCURACY = 250
 
 
+HIGH_ATTR = int(os.environ.get("HIGH_ATTR", "40"))   # a single attribute from +40 is a real stat (top-tier rolls), below it filler
+
+
 def is_filler(key, value, cls):
     k = key.lower()
     if k == "+# to accuracy rating" and cls in ACCURACY_CLASSES and (value or 0) >= HIGH_ACCURACY:
+        return False
+    if re.search(r"to (strength|dexterity|intelligence)$", k) and (value or 0) >= HIGH_ATTR:
+        # +59 Dex / +46 Int (T1 / T2) were left out as filler, so the search found gloves without them (Bramble Grasp,
+        # 2026-12-19: Awakened PoE Trade searched both). They still weigh little and are the first left out if nothing matches.
         return False
     return bool(FILLER_RE.search(k))
 
@@ -1288,6 +1295,10 @@ def key_stats(it, mods, role):
             full, wt = wt, round(wt * tier_factor(tot_tier[name]), 2)
             if full >= 3 > wt:
                 label += " (low tier %d)" % tot_tier[name]
+        if name in ("str", "dex", "int") and (v or 0) >= base.HIGH_ATTR and it["rarity"] == "Rare" and not is_jewel(it):
+            # a high single attribute (+59 Dex / +46 Int) is searched, at the lowest key weight so it's the first left out if nothing
+            # matches (Bramble Grasp, 2026-12-19: both were ignored at weight 2; Awakened PoE Trade searched them)
+            wt = max(wt, 3)
         (keys if wt >= 3 else ignored).append({"label": label, "ids": ids, "value": v, "quality": None, "range": None, "weight": wt, "kind": "total",
                                                "name": name})
     required = cluster_enchants(it, mods, ignored)
