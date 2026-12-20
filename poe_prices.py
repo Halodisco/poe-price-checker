@@ -19,7 +19,7 @@ Each part below is the code of one former file. THIS file is the one to edit: th
 """
 import os, subprocess, sys, types
 
-VERSION = "1.0.46"
+VERSION = "1.0.47"
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 _PARTS = {}
@@ -1817,7 +1817,8 @@ def build(it, keys, mode, widen=1.0, need=None, near=False, also=None):
 CLOSE = 0.2        # close match: at most this share worse AND at most this share better
 FLOOR_CHECK_MIN = 20   # an "at least" this high (chaos)...
 FLOOR_CHECK_FEW = 5    # ...from fewer listings than this missing one stat: check my top stat alone (see judged)
-SAME_LACK = 0.05       # two "missing one stat" groups this close in how much they lack: about equally important stats
+FEW_GOOD = 5           # fewer than this with all my stats, all clearly better: only a ceiling (see good)
+SAME_LACK = 0.05      # two "missing one stat" groups this close in how much they lack: about equally important stats
 BETTER_MIN = 0.05  # at least this much better overall ("a bit better" in the box): mine is priced a step under it
 GOOD = 0.05        # as good as mine: at most this share worse overall (better by any amount) - the cheapest such sets the price
 FAR_BETTER = 0.5   # ...unless even the cheapest as-good one is this share better than mine: then it's only a roof
@@ -2381,6 +2382,12 @@ def _check(text, league, rate, me=""):
             # ...and when every listing with all my stats is FAR better (Glyph Branch, 2026-12-19: one 2 div wand 82% better was
             # the only one, so mine came out 1.5 div), those are only a roof: the judgement below gives "at least" from the
             # listings missing one stat, with the far-better one as "at most"
+            good = []
+        elif (good and not by_close and len(good) < FEW_GOOD and min(l["better"] for l in good) >= CLOSE
+              and os.environ.get("ROOF_FEW") != "0"):
+            # ...and so are just a FEW with all my stats, every one clearly better (by their own extra mods, mostly): they say what
+            # mine is worth at most, not what it sells for (2026-12-20 log check: Luminous Star 35c under 4 jewels at 40-80c, while
+            # 471 missing one of its stats were 1c; Hollow Sphere ~1 div under the only 2 with its fractured mod, similar 10-20c)
             good = []
     judged = None
     if not by_close and mine_vec and not good:
