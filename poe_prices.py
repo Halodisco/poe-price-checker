@@ -19,7 +19,7 @@ Each part below is the code of one former file. THIS file is the one to edit: th
 """
 import os, subprocess, sys, types
 
-VERSION = "1.0.45"
+VERSION = "1.0.46"
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 _PARTS = {}
@@ -1423,7 +1423,16 @@ def key_stats(it, mods, role):
         rng = next((r for r in m["ranges"] if r), None)
         if it["class"] in WEAPON_CLASSES and m["key"].lower() == "adds # to # chaos damage":
             wt = 9  # chaos damage is not in physical / elemental DPS: it defines a chaos weapon (Pandemonium Song), never dropped first
-        if it["rarity"] == "Unique":
+        watcher = it["rarity"] == "Unique" and it.get("name") == "Watcher's Eye" and m["kind"] == "explicit"
+        if watcher and "while affected by" in m["key"].lower():
+            # a Watcher's Eye is bought for its aura mods, each random, even a fixed "+1% max res while affected by Purity of
+            # Elements" (2026-12-20: that one was skipped as "every copy has it", priced 10c as any Discipline eye)
+            wt = 10
+        elif watcher:
+            continue   # its % life / ES / mana: every eye has them, nobody pays for the roll
+        if watcher:
+            pass
+        elif it["rarity"] == "Unique":
             if m["special"]:
                 wt = max(wt, 8)  # a corruption / altar implicit: only some copies have it (Snakebite's Vulnerability on hit)
             elif not rng or rng[0] == rng[1]:
@@ -1806,6 +1815,10 @@ def build(it, keys, mode, widen=1.0, need=None, near=False, also=None):
 # A listing low on both is a CLOSE MATCH: a real comparable. Prices come from those when there are any (your rule, 2026-11-12:
 # "if my rolls are 2 or 3 points below an item listed for 1 divine, price it close to that item, not at the cheapest").
 CLOSE = 0.2        # close match: at most this share worse AND at most this share better
+FLOOR_CHECK_MIN = 20   # an "at least" this high (chaos)...
+FLOOR_CHECK_FEW = 5    # ...from fewer listings than this missing one stat: check my top stat alone (see judged)
+SAME_LACK = 0.05       # two "missing one stat" groups this close in how much they lack: about equally important stats
+BETTER_MIN = 0.05  # at least this much better overall ("a bit better" in the box): mine is priced a step under it
 GOOD = 0.05        # as good as mine: at most this share worse overall (better by any amount) - the cheapest such sets the price
 FAR_BETTER = 0.5   # ...unless even the cheapest as-good one is this share better than mine: then it's only a roof
 UNDER_MAX = 1.5    # priced under a clearly better listing: its price / how much better it is, at most a third off (/ 1.5)
@@ -1976,7 +1989,7 @@ def closeness(mine, theirs):
 NEAREST = 5   # no close match: judge from this many of the listings most like mine
 
 
-def judge(pool):
+def judge(pool, cheapest=False):
     """No close match: a price by judgement, from how each listing's stats compare with mine (your rules, 2026-11-12: "check my
     stats against the other items' stats and make a price"; "if an item with better stats is for sale at 10c, mine must be lower").
       ratio    = the listing's worth next to mine by stat weight: 1 - worse + better (1.25 = a quarter better than mine overall)
@@ -2006,6 +2019,17 @@ def judge(pool):
         # no group of 3: the cheapest of all of them (reviewer, 2026-12-18: a single 300c listing missing another stat set
         # "at least 300c" next to 1c / 2c ones)
         lows = max(cand, key=lambda g: (g[0]["chaos"], len(g))) if cand else sorted(weak, key=lambda l: l["chaos"])[:3]
+        if cand and os.environ.get("FLOOR_SAME") != "0":
+            # ...the dearer group only when what it lacks matters clearly LESS than what the cheaper groups lack (Corpse Urge).
+            # Lacking stats about as important as each other (within SAME_LACK of my item's worth), the gap in price comes from
+            # their OTHER mods, not mine: the cheaper group is the floor (Hollow Barb, 2026-12-20: jewels without its kill-damage
+            # from 10c, without its dagger cold from 100c - both ~28% of mine - said "at least 100c")
+            wv = lambda g: statistics.median(l["worse"] for l in g)
+            same = [g for g in cand if g[0]["chaos"] < lows[0]["chaos"] and wv(g) >= wv(lows) - SAME_LACK]
+            if same:
+                lows = min(same, key=lambda g: g[0]["chaos"])
+        if cheapest:   # the extra "most important stat alone" search ran (see FLOOR_CHECK): the cheapest of all of them
+            lows = sorted(weak, key=lambda l: l["chaos"])[:3]
         better = sorted([l for l in full if l["worse"] <= CLOSE], key=lambda l: l["chaos"])
         floor = lows[0]["chaos"]
         if better and better[0]["chaos"] < floor:
@@ -2259,6 +2283,23 @@ def _check(text, league, rate, me=""):
             mine_vec = stat_vector(it, mods, role)
         except Exception:
             mine_vec = None
+    def compare(l, li):
+        # one listing against mine on every stat (worse / better / higher / lacks / missing); False if it can't be compared
+        try:
+            their_vec = stat_vector(listing_it(it, li), listing_mods(li), role)
+            l["worse"], l["better"] = closeness(mine_vec, their_vec)
+            l["higher"] = any(s.get("key") and s["v"] is not None and (their_vec.get(k) or {}).get("v") is not None
+                              and their_vec[k]["v"] > s["v"] + 1e-6 for k, s in mine_vec.items())
+            l["lacks"] = missing_top(mine_vec, their_vec)
+            l["lacks_top"] = l["lacks"] is not None
+            gone = [k for k, s in mine_vec.items() if s.get("key") and (s["v"] or 0) > 0 and not ((their_vec.get(k) or {}).get("v") or 0)]
+            l["missing"] = os.environ.get("UNDER_MISSING") != "1" and bool(gone)
+            if l["missing"] and not l["lacks_top"]:
+                l["lacks"], l["lacks_top"] = gone[0], True
+            return True
+        except Exception:
+            return False
+
     for si, group in [(i, f[1]) for i, f in enumerate(found)] + [(None, ceiling)]:
         for l in group:
             li = l.pop("item", None)
@@ -2272,6 +2313,13 @@ def _check(text, league, rate, me=""):
                                   and their_vec[k]["v"] > s["v"] + 1e-6 for k, s in mine_vec.items())
                 l["lacks"] = missing_top(mine_vec, their_vec)
                 l["lacks_top"] = l["lacks"] is not None
+                # it doesn't have one of my key stats at all: however much better overall, it never caps / sets my price
+                # (your rule, 2026-12-19). UNDER_MISSING=1 = the old behaviour, for A/B tests.
+                gone = [k for k, s in mine_vec.items() if s.get("key") and (s["v"] or 0) > 0 and not ((their_vec.get(k) or {}).get("v") or 0)]
+                l["missing"] = os.environ.get("UNDER_MISSING") != "1" and bool(gone)
+                if l["missing"] and not l["lacks_top"]:
+                    # treated like one missing a top stat: never "as good", never a cap, only an "at least" floor
+                    l["lacks"], l["lacks_top"] = gone[0], True
             except Exception:
                 continue
             if l["worse"] <= CLOSE and l["better"] <= CLOSE and not l["lacks_top"] and l["id"] not in seen_ids:
@@ -2309,7 +2357,7 @@ def _check(text, league, rate, me=""):
             over = {}
             for group in [f[1] for f in found] + [ceiling]:
                 for l in group:
-                    if ("worse" in l and l["id"] not in seen_ids and l["worse"] <= ONE_SHORT
+                    if ("worse" in l and l["id"] not in seen_ids and l["worse"] <= ONE_SHORT and not l.get("missing")
                             and 1 - l["worse"] + l["better"] >= 1 + CLOSE and l["chaos"] < good[0]["chaos"]):
                         over.setdefault(l["id"], l)
             over = sorted(over.values(), key=lambda l: l["chaos"])
@@ -2321,9 +2369,19 @@ def _check(text, league, rate, me=""):
             over = {}
             for group in [f[1] for f in found] + [ceiling]:
                 for l in group:
-                    if "worse" in l and l["worse"] <= ONE_SHORT and 1 - l["worse"] + l["better"] >= 1 + CLOSE:
+                    if "worse" in l and l["worse"] <= ONE_SHORT and not l.get("missing") and 1 - l["worse"] + l["better"] >= 1 + CLOSE:
                         over.setdefault(l["id"], l)
             over = sorted(over.values(), key=lambda l: l["chaos"])
+    if os.environ.get("UNDER_MISSING") != "1":
+        # (your rule, 2026-12-19) a listing short of one of my stats never caps / sets my price, however much better overall:
+        # the whole "much better overall, short of one of your stats" cap is off (Phoenix Noose / Blight Song were still capped
+        # by listings missing a non-key stat of theirs)
+        over = []
+        if good and good[0]["better"] > FAR_BETTER:
+            # ...and when every listing with all my stats is FAR better (Glyph Branch, 2026-12-19: one 2 div wand 82% better was
+            # the only one, so mine came out 1.5 div), those are only a roof: the judgement below gives "at least" from the
+            # listings missing one stat, with the far-better one as "at most"
+            good = []
     judged = None
     if not by_close and mine_vec and not good:
         pool = {}
@@ -2332,6 +2390,29 @@ def _check(text, league, rate, me=""):
                 if "worse" in l:
                     pool.setdefault(l["id"], l)
         judged = judge(list(pool.values())) if pool else None
+        # a high "at least" from only a few listings missing one of my stats: those few are often worth more for mods mine
+        # doesn't have (Hollow Barb, 2026-12-20: a 3-mod abyss jewel came out "at least 100c" from the only 3 jewels with its
+        # flat lightning and kill-damage, priced for their other mods; plain ones like it sell for a few chaos). One extra
+        # search, my most important stat alone, and the floor is the cheapest of all of them. FLOOR_CHECK=0 = the old behaviour.
+        weak_n = len([l for l in pool.values() if l.get("lacks_top")])
+        if (judged and judged.get("floor") and judged["price"] >= FLOOR_CHECK_MIN and weak_n < FLOOR_CHECK_FEW
+                and new_flow and mod_keys and os.environ.get("FLOOR_CHECK") != "0"):
+            top_keys = [k for k in keys if k is mod_keys[0] or k.get("must") or k.get("fractured")
+                        or (k["kind"] in ("weapon", "defence", "enchant", "defence_floor") and not k.get("soft"))]
+            try:
+                tq = build(it, top_keys, "min")
+                tt, tl, ts = run(tq, league, mine, rate, fetch=20)
+                trail.append("only %s (the few found missing one stat were pricey): %d" % (mod_keys[0]["label"], tt))
+                for l in tl:
+                    li = l.pop("item", None)
+                    if li and l["id"] not in pool and compare(l, li):
+                        if not l["lacks_top"]:
+                            l["lacks"], l["lacks_top"] = ("only", "top"), True   # mine has more of my key stats: still weaker
+                        pool[l["id"]] = l
+                found.append((tt, tl, ts, 1.0, top_keys, tq))
+                judged = judge(list(pool.values()), cheapest=True)
+            except Exception:
+                pass
     # every listing counts, also several from one seller: copies a buyer can take at that price ARE the market (tried counting each
     # seller once, as Awakened PoE Trade groups them for display: three real 8c copies then made the price 15c, above them)
     # no listing is skipped as "bait", however cheap: every search is instant buyout, so its price is a real sale anyone can make
@@ -2397,7 +2478,13 @@ def _check(text, league, rate, me=""):
     # listing is short by nature: its extras keep half credit.
     over_ids = {id(l) for l in over}
     pratio = lambda l: 1 - l["worse"] + (EXTRA_CREDIT * l["better"] if (l["worse"] <= GOOD or id(l) in over_ids) else 0)
-    below = lambda l: l["chaos"] / min(UNDER_MAX, pratio(l)) if ("worse" in l and pratio(l) > 1 + CLOSE) else l["chaos"]
+    below0 = lambda l: l["chaos"] / min(UNDER_MAX, pratio(l)) if ("worse" in l and pratio(l) > 1 + CLOSE) else l["chaos"]
+    # any listing as good as mine and BETTER (a bit better or more: the box's "a bit better" / "better than yours") puts mine at
+    # least one price step under it (your rule, 2026-12-19: Tempest Nails was 50c, equal to one 32% better at 50c).
+    # UNDER_BETTER=0 = the old behaviour, for A/B tests.
+    step_under = lambda c: base.tidy(c - 1e-6, rate, down=True) if c > 1 else c
+    below = lambda l: (min(below0(l), step_under(l["chaos"])) if ("worse" in l and l["worse"] <= GOOD and ratio(l) >= 1 + BETTER_MIN
+                                                                    and os.environ.get("UNDER_BETTER") != "0") else below0(l))
     cap_at = lambda c: (below(c) if pratio(c) > 1 + CLOSE else c["chaos"] / min(1.0, max(0.5, pratio(c)))) if "worse" in c else c["chaos"]
     cl = sorted(cl, key=cap_at)
     roof_under = None   # priced under a clearly better listing: the final rounding must stay under its price
