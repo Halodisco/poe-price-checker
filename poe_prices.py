@@ -19,7 +19,7 @@ Each part below is the code of one former file. THIS file is the one to edit: th
 """
 import os, subprocess, sys, types
 
-VERSION = "1.0.49"
+VERSION = "1.0.50"
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 _PARTS = {}
@@ -546,7 +546,8 @@ def add_ninja(out, it, league, rate):
         return out
     c = nl["chaosValue"]
     out["ninja_chaos"] = c
-    note = "poe.ninja: %s for this unique with any rolls (%d listed)" % (("%g div" % round(c / rate, 2)) if c >= rate else "%gc" % round(c), nl.get("listingCount") or 0)
+    note = "poe.ninja: %s for this %s with any rolls (%d listed)" % (("%g div" % round(c / rate, 2)) if c >= rate else "%gc" % round(c),
+                                                                      "Foulborn version" if it.get("foulborn") else "unique", nl.get("listingCount") or 0)
     if out.get("suggested_chaos") is None:
         out["suggested_chaos"] = out["fair_chaos"] = tidy(c, rate)
         out["confidence"], out["low_conf"] = "Low", "no close copy on trade: poe.ninja's price for any rolls"
@@ -1102,21 +1103,41 @@ def score(e):
     return e["weight"] * (0.7 + 0.6 * (e["quality"] if e.get("quality") is not None else 0.5))
 
 
+def presence_ids(it, key, kind):
+    """Trade ids to ask only whether a line is THERE, not its roll: also when the site words it the other way round ("-30% to Fire
+    Resistance" is "+#% to ..." there, "20% reduced" is "#% increased" with a negative value)."""
+    flip = {"reduced": "increased", "increased": "reduced", "slower": "faster", "faster": "slower", "less": "more", "more": "less"}
+    turned = re.sub(r"\b(%s)\b" % "|".join(flip), lambda m: flip[m.group(1)], key, count=1)
+    for k in (key, "+" + key, turned):
+        ids = stat_ids(it, k, kind)[0]
+        if ids:
+            return ids
+    return []
+
+
 def foulborn_keys(it, mods, ignored):
     """A Foulborn unique's changed mod(s): each copy has its own, and it is what the copy is bought for, so it is required in every
     search ("must"). They are fixed lines, and were skipped like the lines every copy has: The Three Dragons was priced from
     copies with any Foulborn mod (2026-12-21). One the site has no stat for goes to it["foulborn_missing"], which the box shows."""
-    req, it["foulborn_missing"] = [], []
+    req, it["foulborn_missing"], it["foulborn_rest"], it["foulborn_loose"] = [], [], [], []
     if not it.get("foulborn"):
         return req
     mine = [m for m in mods if m.get("foulborn")]
-    for g in sorted({m["group"] for m in mine}):
-        lines = [m for m in mine if m["group"] == g]
+    # ...and its other, original lines must be there too (any roll; added in `build`): a second Foulborn mod replaces one of them, so
+    # this keeps other versions out. They are not always dearer: Ancestral Vision with only the suppress mod is 16 div, with a
+    # second one 2 div, and those set its price (2026-12-21).
+    unique_lines = [m for m in mods if m["kind"] == "explicit" and (m.get("foulborn") or mine)]
+    for g in sorted({m["group"] for m in unique_lines}):
+        lines = [m for m in unique_lines if m["group"] == g]
         whole = dict(lines[0], key="\n".join(m["key"] for m in lines), line=" / ".join(m["line"] for m in lines),
                      vals=[v for m in lines for v in m["vals"]], ranges=[r for m in lines for r in m["ranges"]])
         # a two-line mod is one stat on the site, else one stat per line
         for m in [whole] if stat_ids(it, whole["key"], whole["kind"])[0] else lines:
             ids, mask, sign = stat_ids(it, m["key"], m["kind"])
+            if not m.get("foulborn"):
+                ids = ids or presence_ids(it, m["key"], m["kind"])
+                (it["foulborn_rest"] if ids else it["foulborn_loose"]).append(ids or m["line"])
+                continue
             if not ids:
                 it["foulborn_missing"].append(m["line"])
                 ignored.append({"label": m["line"] + " (Foulborn mod: no trade stat)", "weight": 0})
@@ -1657,6 +1678,7 @@ def build(it, keys, mode, widen=1.0, need=None, near=False, also=None):
         # since an item carries only one of those ids)
         held = (1 if top_key is not None else 0) + (1 if also is not None and also is not top_key and any(also is e for e in keys) else 0)
         q["stats"] = [{"type": "count", "value": {"min": max(1, need - held)}, "filters": [f for g in q["stats"] for f in g["filters"]]}]
+    must += [[{"id": i} for i in ids] for ids in it.get("foulborn_rest") or []]   # the same Foulborn version (see foulborn_keys)
     for f in must:
         q["stats"].append({"type": "and", "filters": f} if len(f) == 1 else {"type": "count", "value": {"min": 1}, "filters": f})
     if wf:
@@ -2344,7 +2366,9 @@ def _check(text, league, rate, me="", craft=None, six=False, limit=None):
             ceiling = []
     notes, low = [], ""
     foul_note = ("Foulborn mod not searched (%s): this price is for ANY Foulborn version, check it by hand" % "; ".join(it["foulborn_missing"])
-                 if it.get("foulborn_missing") else "")
+                 if it.get("foulborn_missing") else
+                 "another Foulborn version may be among these: the trade site can't search \"%s\"" % "; ".join(it["foulborn_loose"])
+                 if it.get("foulborn_loose") else "")
     if foul_note:
         notes.append(foul_note)
     # ---- every listing fetched (all the steps + the ceiling) compared with mine on every stat: see "how close is a listing"
@@ -2770,7 +2794,7 @@ def _check(text, league, rate, me="", craft=None, six=False, limit=None):
             out["notes"] = "no %s %s like yours is listed for instant buyout: price it by hand, or list it high and lower it slowly" % (
                 " ".join(state), it["class"].lower())
         elif it.get("foulborn"):
-            out["notes"] = foul_note or "no copy with the same Foulborn mod is listed for instant buyout"
+            out["notes"] = foul_note or "no copy of the same Foulborn version is listed for instant buyout"
         return base.add_ninja(out, it, league, rate)
     n = len(use)
     out["suggested_chaos"] = out["fair_chaos"] = base.tidy(price, rate, down=bool(good or (ceil is not None and price == ceil) or (judged and (judged["roof"] or judged.get("floor")))))
