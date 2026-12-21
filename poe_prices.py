@@ -19,7 +19,7 @@ Each part below is the code of one former file. THIS file is the one to edit: th
 """
 import os, subprocess, sys, types
 
-VERSION = "1.0.47"
+VERSION = "1.0.48"
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 _PARTS = {}
@@ -266,8 +266,7 @@ def load_stats():
             # (a cluster jewel's "Added Small Passive Skills grant: 12% increased Fire Damage" = enchant.stat_3948993189|13): keep those
             if "|" in e["id"]:
                 _choices.setdefault((t.lower(), e["type"]), []).append(e["id"])
-            if "\n" in t:
-                continue
+            # (two-line stats are kept under their full text, line break included: some Foulborn mods are one - see foulborn_keys)
             loc = t.endswith(" (Local)")
             slot = "local" if loc else "global"
             # ~250 mod texts have more than one id on the trade site (e.g. "+#% chance to Suppress Spell Damage"), and items carry
@@ -507,6 +506,19 @@ def ninja_lines(league, typ):
     return lines
 
 
+def mod_text(line):
+    """A mod line without its numbers, so poe.ninja's "(30-39)% chance ..." and an item's "35(30-39)% chance ..." are the same text."""
+    n = r"-?\d+(?:\.\d+)?"
+    line = re.sub(r"\s+\u2014 Unscalable Value$", "", line.strip())
+    line = re.sub(r"(?:%s)?\(%s-%s\)" % (n, n, n), "#", line)
+    return re.sub(n, "#", line).lower()
+
+
+def ninja_mod_lines(line):
+    """The Foulborn mod lines of one poe.ninja entry, as mod_text."""
+    return {mod_text(x) for m in line.get("mutatedModifiers") or [] for x in (m.get("text") or "").split("\n") if x.strip()}
+
+
 def ninja_unique(it, league):
     """poe.ninja's line for this unique (same name and base, same 5L / 6L), or None. Its price is for any rolls."""
     links = it.get("links", 0) if it["class"] in LINK_CLASSES and it.get("links", 0) >= 5 else 0
@@ -514,8 +526,11 @@ def ninja_unique(it, league):
     for typ in NINJA_UNIQUE_TYPES:
         found = [l for l in ninja_lines(league, typ) if l.get("name") == name and l.get("baseType") == it["base"]
                  and (l.get("links") or 0) == links and (l.get("count") or 0) >= NINJA_MIN_COUNT]
-        if found and it.get("foulborn") and len({l.get("variant") for l in found}) > 1:
-            return None   # priced per Foulborn mod, which can't be told from here: a wrong one could be far off
+        if found and it.get("foulborn"):
+            # priced per Foulborn mod: only the variant with exactly my Foulborn mod(s), a wrong one could be far off (2026-12-21)
+            found = [l for l in found if it.get("foulborn_mods") and ninja_mod_lines(l) == it["foulborn_mods"]]
+            if not found:
+                return None
         if found:
             plain = [l for l in found if not l.get("variant")] or found   # the normal version before special variants
             return dict(max(plain, key=lambda l: l.get("listingCount") or 0), _type=typ)
@@ -979,6 +994,7 @@ VAL = re.compile(r"(%s)(?:\((%s)-(%s)\))?" % (NUM, NUM, NUM))
 def parse_mods(text):
     """Every mod line with its kind, tier, affix, values and their roll ranges (advanced copy). Plain copies: no ranges / tiers."""
     mods, kind, tier, affix, special, adv, head_frac = [], None, None, None, False, False, False
+    foul = False   # under a "{ Foulborn Unique Modifier ... }" header
     group = 0   # one number per mod: a hybrid mod's two lines ("54% physical damage" + "123 accuracy") share it
     for raw in text.splitlines():
         # the game puts an invisible zero-width space in some skill names ("Grants Level 22 \u200bRallying Cry"): the trade stat
@@ -997,6 +1013,7 @@ def parse_mods(text):
             t = re.search(r"\(Tier: (\d+)\)", l)
             tier = int(t.group(1)) if t else None
             affix = "prefix" if "Prefix" in l else "suffix" if "Suffix" in l else None
+            foul = l.startswith("{ Foulborn ")
             head_frac = bool(re.match(r"\{ Fractured ", l))   # advanced copy: "{ Fractured Prefix Modifier ... }" (not a mod name)
             continue
         tag = re.search(r" \((implicit|crafted|fractured|enchant)\)$", l)
@@ -1026,7 +1043,7 @@ def parse_mods(text):
         if not adv:
             group += 1  # plain copy: no mod headers, so every line counts as its own mod
         mods.append({"key": VAL.sub("#", l).strip(), "kind": k, "vals": vals, "ranges": rngs, "tier": tier if k != "implicit" else None,
-                     "group": group, "line": text_line, "fractured": frac,
+                     "group": group, "line": text_line, "fractured": frac, "foulborn": foul,
                      "affix": affix, "special": special and k == "implicit", "value": sum(vals) / len(vals) if vals else None,
                      "quality": round(sum(q) / len(q), 2) if q else None})
     return mods
@@ -1268,6 +1285,34 @@ def score(e):
     return e["weight"] * (0.7 + 0.6 * (e["quality"] if e.get("quality") is not None else 0.5))
 
 
+def foulborn_keys(it, mods, ignored):
+    """A Foulborn unique's changed mod(s): each copy has its own, and it is what the copy is bought for, so it is required in every
+    search ("must"). They are fixed lines, and were skipped like the lines every copy has: The Three Dragons was priced from
+    copies with any Foulborn mod (2026-12-21). One the site has no stat for goes to it["foulborn_missing"], which the box shows."""
+    req, it["foulborn_missing"] = [], []
+    if not it.get("foulborn"):
+        return req
+    mine = [m for m in mods if m.get("foulborn")]
+    for g in sorted({m["group"] for m in mine}):
+        lines = [m for m in mine if m["group"] == g]
+        whole = dict(lines[0], key="\n".join(m["key"] for m in lines), line=" / ".join(m["line"] for m in lines),
+                     vals=[v for m in lines for v in m["vals"]], ranges=[r for m in lines for r in m["ranges"]])
+        # a two-line mod is one stat on the site, else one stat per line
+        for m in [whole] if stat_ids(it, whole["key"], whole["kind"])[0] else lines:
+            ids, mask, sign = stat_ids(it, m["key"], m["kind"])
+            if not ids:
+                it["foulborn_missing"].append(m["line"])
+                ignored.append({"label": m["line"] + " (Foulborn mod: no trade stat)", "weight": 0})
+                continue
+            vals = [x for x, real in zip(m["vals"], mask) if real] if mask and len(mask) == len(m["vals"]) else m["vals"]
+            req.append({"label": fill(m["key"].replace("\n", " / "), m["vals"]) + " (Foulborn)", "ids": ids,
+                        "value": sum(vals) / len(vals) if vals and sign > 0 else None, "quality": None,
+                        "range": next((r for r in m["ranges"] if r), None), "weight": 10, "kind": "mod", "special": False, "must": True})
+    if not mine:
+        it["foulborn_missing"].append("not readable from this copy")
+    return req
+
+
 def key_stats(it, mods, role):
     """The item's key stats, most valuable first: [{label, ids, value, quality, range, weight, kind}], and what was set aside why."""
     tots, in_total, tot_tier = totals(it, mods)
@@ -1301,7 +1346,7 @@ def key_stats(it, mods, role):
             wt = max(wt, 3)
         (keys if wt >= 3 else ignored).append({"label": label, "ids": ids, "value": v, "quality": None, "range": None, "weight": wt, "kind": "total",
                                                "name": name})
-    required = cluster_enchants(it, mods, ignored)
+    required = cluster_enchants(it, mods, ignored) + foulborn_keys(it, mods, ignored)
     if it["class"] == "Amulets" and it["rarity"] == "Rare":
         # the anoint ("Allocates Whispers of Doom") can be worth several divines: only amulets with the SAME anoint compare. The
         # site has one "Allocates #" stat with a numbered choice per notable. Required in every search ("must"), compared there
@@ -1354,6 +1399,8 @@ def key_stats(it, mods, role):
         if part_of_skill(m) and m["vals"]:
             skill_extra[m["key"]] = skill_extra.get(m["key"], 0) + sum(m["vals"]) / len(m["vals"])
     for m in mods:
+        if it.get("foulborn") and m.get("foulborn"):
+            continue   # required already (see foulborn_keys)
         if part_of_skill(m):
             ignored.append({"label": fill(m["key"], m["vals"]) + " (part of the skill / support mod)", "weight": 0})
             continue
@@ -1819,7 +1866,7 @@ FLOOR_CHECK_MIN = 20   # an "at least" this high (chaos)...
 FLOOR_CHECK_FEW = 5    # ...from fewer listings than this missing one stat: check my top stat alone (see judged)
 FEW_GOOD = 5           # fewer than this with all my stats, all clearly better: only a ceiling (see good)
 SAME_LACK = 0.05      # two "missing one stat" groups this close in how much they lack: about equally important stats
-BETTER_MIN = 0.05  # at least this much better overall ("a bit better" in the box): mine is priced a step under it
+BETTER_MIN = float(os.environ.get("BETTER_MIN", "0.05"))  # A/B test switch; at least this much better overall ("a bit better" in the box): mine is priced a step under it
 GOOD = 0.05        # as good as mine: at most this share worse overall (better by any amount) - the cheapest such sets the price
 FAR_BETTER = 0.5   # ...unless even the cheapest as-good one is this share better than mine: then it's only a roof
 UNDER_MAX = 1.5    # priced under a clearly better listing: its price / how much better it is, at most a third off (/ 1.5)
@@ -2153,6 +2200,7 @@ def _check(text, league, rate, me=""):
     base.at_20_quality(it)
     mods = parse_mods(text)
     role = build_type(it, mods)
+    it["foulborn_mods"] = {base.mod_text(m["line"]) for m in mods if m.get("foulborn")}   # for poe.ninja's price of this version
     keys, ignored, dead = key_stats(it, mods, role)
     mine = {a.strip().lower() for a in me.split(",") if a.strip()}
     unique = it["rarity"] == "Unique"
@@ -2231,7 +2279,10 @@ def _check(text, league, rate, me=""):
         n_real = len(keys)
         if n_real >= 3:
             steps.append((2.0, drop_least(keys, 1)))
-        if n_real >= 4:
+        foul = [k for k in keys if k.get("must")]
+        if foul and len(foul) < n_real:
+            steps.append((2.0, foul))   # a Foulborn copy: any rolls, but always with the same Foulborn mod
+        elif n_real >= 4:
             steps.append((2.0, drop_least(keys, 2)))
         plain = [k for k in keys if not k.get("special")]
         if plain and len(plain) < len(keys):
@@ -2277,6 +2328,10 @@ def _check(text, league, rate, me=""):
         else:
             ceiling = []
     notes, low = [], ""
+    foul_note = ("Foulborn mod not searched (%s): this price is for ANY Foulborn version, check it by hand" % "; ".join(it["foulborn_missing"])
+                 if it.get("foulborn_missing") else "")
+    if foul_note:
+        notes.append(foul_note)
     # ---- every listing fetched (all the steps + the ceiling) compared with mine on every stat: see "how close is a listing"
     close, seen_ids, mine_vec = [], set(), None
     if it["rarity"] == "Rare":
@@ -2490,7 +2545,7 @@ def _check(text, league, rate, me=""):
     # least one price step under it (your rule, 2026-12-19: Tempest Nails was 50c, equal to one 32% better at 50c).
     # UNDER_BETTER=0 = the old behaviour, for A/B tests.
     step_under = lambda c: base.tidy(c - 1e-6, rate, down=True) if c > 1 else c
-    below = lambda l: (min(below0(l), step_under(l["chaos"])) if ("worse" in l and l["worse"] <= GOOD and ratio(l) >= 1 + BETTER_MIN
+    below = lambda l: (min(below0(l), step_under(l["chaos"])) if ("worse" in l and l["worse"] <= GOOD and l["better"] > 0 and ratio(l) >= 1 + BETTER_MIN
                                                                     and os.environ.get("UNDER_BETTER") != "0") else below0(l))
     cap_at = lambda c: (below(c) if pratio(c) > 1 + CLOSE else c["chaos"] / min(1.0, max(0.5, pratio(c)))) if "worse" in c else c["chaos"]
     cl = sorted(cl, key=cap_at)
@@ -2745,6 +2800,8 @@ def _check(text, league, rate, me=""):
             # only items in the same state are compared (a synthesised item with plain ones would be priced by different items)
             out["notes"] = "no %s %s like yours is listed for instant buyout: price it by hand, or list it high and lower it slowly" % (
                 " ".join(state), it["class"].lower())
+        elif it.get("foulborn"):
+            out["notes"] = foul_note or "no copy with the same Foulborn mod is listed for instant buyout"
         return base.add_ninja(out, it, league, rate)
     n = len(use)
     out["suggested_chaos"] = out["fair_chaos"] = base.tidy(price, rate, down=bool(good or (ceil is not None and price == ceil) or (judged and (judged["roof"] or judged.get("floor")))))
@@ -2791,6 +2848,8 @@ def _check(text, league, rate, me=""):
         # nothing weighted on the item (only filler) or the comparison failed: the price is just the cheapest of its kind
         # (eleventh review, 2026-12-11: such a check came out High)
         reasons.append("nothing on this item to compare stat by stat: the price is what the cheapest items of its kind are listed for")
+    if foul_note:
+        reasons.append(foul_note)
     if n < 3:
         # (as-good pricing: the range is the as-good listings' own, not the weaker items' around them)
         pool = [l["chaos"] for l in (good or like)]
@@ -3443,6 +3502,7 @@ DEFAULTS = {
     "chaos_per_divine": 130,          # only used when auto_rate is off, or when no rate could ever be read (then the box says so)
     "accounts": "",                    # your account name(s), comma separated: your own listings are ignored
     "hotkey": "D",                    # pressed together with Ctrl
+    "only_in_game": True,             # the hotkey works only while Path of Exile is the active window (False = everywhere)
     "auto_close_seconds": 60,
     "auto_rate": True,                # look up today's chaos-per-divine rate from the trade site; the last rate read is saved and used if a lookup fails
     "rate_refresh_minutes": 30,
@@ -3678,17 +3738,65 @@ def nudge_mouse():
     user32.mouse_event(0x0001, ctypes.c_ulong(-1 & 0xFFFFFFFF).value, 0, 0, 0)
 
 
-def hotkey_thread(q, key):
+def is_game(exe, title):
+    """Is this the Path of Exile 1 window? By program name (PathOfExile.exe, PathOfExileSteam.exe, ..._x64.exe); by title when
+    Windows won't tell the program (the game runs as administrator)."""
+    if title.strip().lower().startswith("path of exile 2"):
+        return False
+    return exe.lower().startswith("pathofexile") if exe else title.strip().lower() == "path of exile"
+
+
+def game_active():
+    """True while Path of Exile is the window in front."""
+    try:
+        user32, wintypes = win_api()
+        k32 = ctypes.windll.kernel32
+        user32.GetForegroundWindow.restype = wintypes.HWND
+        user32.GetWindowTextW.argtypes = [wintypes.HWND, wintypes.LPWSTR, ctypes.c_int]
+        user32.GetWindowThreadProcessId.argtypes = [wintypes.HWND, ctypes.POINTER(wintypes.DWORD)]
+        k32.OpenProcess.restype = wintypes.HANDLE
+        k32.QueryFullProcessImageNameW.argtypes = [wintypes.HANDLE, wintypes.DWORD, wintypes.LPWSTR, ctypes.POINTER(wintypes.DWORD)]
+        k32.CloseHandle.argtypes = [wintypes.HANDLE]
+        hwnd = user32.GetForegroundWindow()
+        if not hwnd:
+            return False
+        title, pid, exe = ctypes.create_unicode_buffer(256), wintypes.DWORD(), ""
+        user32.GetWindowTextW(hwnd, title, 256)
+        user32.GetWindowThreadProcessId(hwnd, ctypes.byref(pid))
+        h = k32.OpenProcess(0x1000, False, pid.value)   # PROCESS_QUERY_LIMITED_INFORMATION
+        if h:
+            path, size = ctypes.create_unicode_buffer(1024), wintypes.DWORD(1024)
+            if k32.QueryFullProcessImageNameW(h, 0, path, ctypes.byref(size)):
+                exe = os.path.basename(path.value)
+            k32.CloseHandle(h)
+        return is_game(exe, title.value)
+    except Exception:
+        return False
+
+
+def hotkey_thread(q, key, only_in_game=True):
+    """Ctrl+key -> ("hotkey",) on the queue. A registered hotkey is taken from EVERY program (Ctrl+F in the browser), so it is
+    registered only while the game is in front and given back when it isn't: looked at 5 times a second (2026-12-21)."""
     user32, wintypes = win_api()
     vk = ord(key.upper())
     MOD_CONTROL, MOD_NOREPEAT, WM_HOTKEY = 0x2, 0x4000, 0x312
-    if not user32.RegisterHotKey(None, 1, MOD_CONTROL | MOD_NOREPEAT, vk):
-        q.put(("fatal", "Could not register Ctrl+%s - another program (maybe Awakened PoE Trade) already uses it. "
-                        "Close it or change \"hotkey\" in %s" % (key.upper(), CONFIG_PATH)))
-        return
+    held = told = False
+    user32.SetTimer(None, 0, 200, None)   # wakes the loop below
     msg = wintypes.MSG()
-    while user32.GetMessageW(ctypes.byref(msg), None, 0, 0) != 0:
-        if msg.message == WM_HOTKEY:
+    while True:
+        want = not only_in_game or game_active()
+        if want and not held:
+            held = bool(user32.RegisterHotKey(None, 1, MOD_CONTROL | MOD_NOREPEAT, vk))
+            if not held and not told:   # said once; tried again on every look, so closing the other program is enough
+                told = True
+                q.put(("fatal", "Could not register Ctrl+%s - another program (maybe Awakened PoE Trade) already uses it. "
+                                "Close it or change \"hotkey\" in %s" % (key.upper(), CONFIG_PATH)))
+        elif held and not want:
+            user32.UnregisterHotKey(None, 1)
+            held = False
+        if user32.GetMessageW(ctypes.byref(msg), None, 0, 0) <= 0:
+            return
+        if msg.message == WM_HOTKEY and (not only_in_game or game_active()):
             q.put(("hotkey",))
 
 
@@ -3749,7 +3857,7 @@ class App:
         if self.demo:
             self.root.after(200, self.demo_show)
         else:
-            threading.Thread(target=hotkey_thread, args=(self.q, self.cfg["hotkey"]), daemon=True).start()
+            threading.Thread(target=hotkey_thread, args=(self.q, self.cfg["hotkey"], self.cfg.get("only_in_game", True)), daemon=True).start()
             threading.Thread(target=self.preload, daemon=True).start()
             if self.cfg.get("auto_rate") or self.auto_league:
                 threading.Thread(target=self.rate_loop, daemon=True).start()
