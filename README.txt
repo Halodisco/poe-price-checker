@@ -8,7 +8,7 @@ START
      Windows may show "Windows protected your PC" (the .exe is not signed): click "More info" -> "Run anyway".
   3. Play PoE in "Windowed" or "Windowed Fullscreen" (not exclusive Fullscreen).
        Ctrl+D  over an item = price box
-       Ctrl+F  over an item = craft advice (which bench crafts / 6-link add value; takes ~40 s)
+       Ctrl+F  over an item = craft advice (what a bench craft / 6-link adds after its cost; takes 10-20 s)
      Keep the black window open while you play; close it to stop.
 
 SETTINGS
