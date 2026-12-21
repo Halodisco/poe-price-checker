@@ -19,7 +19,7 @@ Each part below is the code of one former file. THIS file is the one to edit: th
 """
 import os, subprocess, sys, types
 
-VERSION = "1.0.48"
+VERSION = "1.0.49"
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 _PARTS = {}
@@ -30,7 +30,7 @@ _PARTS = {}
 # ========================================================================================================================
 _PARTS['poe_price_engine_base'] = r'''#!/usr/bin/env python3
 """The engine's base: the trade-site connection and its rate limits, the stat list, item reading, league / divine rate,
-poe.ninja prices and the bench-craft advisor. It no longer prices items itself (the old checker's own pricing was removed 2026-11-10;
+and poe.ninja prices. It no longer prices items itself (the old checker's own pricing was removed 2026-11-10;
 the engine below does all pricing). Python 3.8+, no extra packages.
 
 Optional: set POESESSID env var if the trade site returns HTTP 403.
@@ -713,195 +713,12 @@ def at_20_quality(it):
         it["weapon"]["pdps"] = it["weapon"]["pdps"] * 120.0 / (100 + q)
 
 
-# ---------------------------------------------------------------- craft advisor
-# Bench crafts worth testing per item type, best first (my own game knowledge, not scraped data): (stat text as on the trade site, side)
-# A craft is only tested if the trade site's stat list has a "crafted" version of it, which proves the bench can make it.
-CRAFT_WISHLIST = {
-    "armour": [("+# to maximum life", "prefix"), ("+#% to chaos resistance", "suffix"), ("+#% to fire resistance", "suffix"),
-               ("+#% to cold resistance", "suffix"), ("+#% to lightning resistance", "suffix"), ("+# to maximum energy shield", "prefix")],
-    "jewellery": [("+# to maximum life", "prefix"), ("+#% to chaos resistance", "suffix"), ("+#% to fire resistance", "suffix"),
-                  ("+#% to cold resistance", "suffix"), ("+#% to lightning resistance", "suffix"), ("+# to all attributes", "suffix")],
-    "weapon": [("adds # to # physical damage", "prefix"), ("adds # to # fire damage", "prefix"), ("adds # to # cold damage", "prefix"),
-               ("adds # to # lightning damage", "prefix"), ("#% increased attack speed", "suffix"), ("#% increased critical strike chance", "suffix"),
-               ("#% increased critical strike chance for spells", "suffix"), ("#% increased spell damage", "prefix")],
-}
-CRAFT_LABEL = {'+# to maximum life': '+ Life', '+#% to chaos resistance': '+ Chaos res', '+#% to fire resistance': '+ Fire res', '+#% to cold resistance': '+ Cold res', '+#% to lightning resistance': '+ Lightning res', '+# to maximum energy shield': '+ Energy shield', '+# to all attributes': '+ All attributes', 'adds # to # physical damage': '+ Added phys damage', 'adds # to # fire damage': '+ Added fire damage', 'adds # to # cold damage': '+ Added cold damage', 'adds # to # lightning damage': '+ Added lightning damage', '#% increased attack speed': '+ Attack speed', '#% increased critical strike chance': '+ Crit chance', '#% increased critical strike chance for spells': '+ Spell crit chance', '#% increased spell damage': '+ Spell damage'}
-CRAFT_GROUP = {"Gloves": "armour", "Boots": "armour", "Helmets": "armour", "Body Armours": "armour", "Shields": "armour",
-               "Rings": "jewellery", "Amulets": "jewellery", "Belts": "jewellery"}
-MAX_CRAFT_SEARCHES = 5   # was 9: with the price check first, Ctrl+F went over your ~8 searches / 5 min (eleventh review, 2026-12-11)
-
-
-CASTER_DEFAULT = {"Staves", "Sceptres", "Rune Daggers"}      # these are normally played with spells
-BOTH_DEFAULT = {"Wands", "Daggers"}                         # can go either way: the item's own mods decide
-
-
-def craft_relevant(text, it, cls):
-    """Is this bench craft useful on THIS item? Spell crafts only on spell items, attack crafts only on attack items,
-    energy shield only on a base that has energy shield. Uses the item's own mods and base to decide."""
-    if "energy shield" in text:
-        return bool(it.get("defences", {}).get("es"))
-    if CATEGORY.get(cls, "").startswith("weapon."):
-        keys = " ".join(k.lower() for k, _, _, _ in it["lines"])
-        spell_ev = "spell" in keys or "cast speed" in keys
-        attack_ev = "attack speed" in keys or "physical damage" in keys or "attacks" in keys or "adds # to #" in keys
-        if spell_ev and not attack_ev:
-            mode = "spell"
-        elif attack_ev and not spell_ev:
-            mode = "attack"
-        elif cls in CASTER_DEFAULT:
-            mode = "spell"
-        elif cls in BOTH_DEFAULT:
-            mode = "both"
-        else:
-            mode = "attack"
-        is_spell = "spell" in text
-        if mode == "spell" and not is_spell:
-            return False
-        if mode == "attack" and is_spell:
-            return False
-    return True
+# item types the craft advisor (engine part: `_advise`) knows bench crafts for
+CRAFT_CLASSES = {"Gloves", "Boots", "Helmets", "Body Armours", "Shields", "Rings", "Amulets", "Belts", "Quivers"}
 
 
 def craft_group(cls):
-    if cls in CRAFT_GROUP:
-        return CRAFT_GROUP[cls]
-    return "weapon" if CATEGORY.get(cls, "").startswith("weapon.") else None
-
-
-def price_query(q, league, rate, me, fetch=10):
-    """One search + one fetch: the cheapest comparable listings (not yours)."""
-    res = call("POST", "/api/trade/search/" + urllib.parse.quote(league), {"query": q, "sort": {"price": "asc"}})
-    out = {"total": res.get("total", 0), "fair": None, "low": None, "n": 0,
-           "link": "%s/trade/search/%s/%s" % (BASE, urllib.parse.quote(league), res.get("id", ""))}
-    ids = res.get("result", [])[:fetch]
-    if not ids:
-        return out
-    mine = {a.strip().lower() for a in me.split(",") if a.strip()}
-    prices = []
-    data = call("GET", "/api/trade/fetch/%s?query=%s" % (",".join(ids), res["id"]))
-    for r in data["result"]:
-        lst = r.get("listing", {})
-        if lst.get("account", {}).get("name", "").lower() in mine or not lst.get("price"):
-            continue
-        c = to_chaos(lst["price"], rate)
-        if c is not None:
-            prices.append(c)
-    prices.sort()   # (no cheapest skipped as bait: instant buyout listings are real sales - your call, 2026-12-11)
-    out["n"] = len(prices)
-    if len(prices) >= 2:
-        out["low"] = tidy(prices[0], rate)
-        out["fair"] = tidy(statistics.median(prices[:3]), rate)
-    return out
-
-
-def craft_stat_id(text, cls):
-    d = _stats.get((text, "crafted"))
-    if not d:
-        return None
-    return d["local"] if d.get("local") and is_local_mod(text, cls) else (d.get("global") or d.get("local"))
-
-
-def _advise(out, league, rate, me="", budget=MAX_CRAFT_SEARCHES, should_stop=None):
-    """Which bench crafts (up to 3) and which link upgrade would add value? Compares the cheapest similar items WITH the craft
-    against the price of similar items as they are. The searches are the ENGINE's own "like yours" search plus the craft
-    (out['_ctx']: 'it', 'build' = function making that search, 'like_price' = what items like this one are listed for),
-    so the craft prices and the base price are measured the same way. Returns a dict for the overlay."""
-    ctx = out.get("_ctx") or {}
-    base = ctx.get("like_price") if ctx.get("like_price") is not None else out.get("fair_chaos")
-    adv = {"base": base, "crafts": [], "links": None, "notes": [], "searches": 0}
-    if not ctx.get("build"):
-        return adv
-    it, cost = ctx["it"], 0  # craft costs are not subtracted: the result is the value each craft adds
-    cls = it["class"]
-    state = {"left": budget}
-
-    def run(extra_filters, links=None, texts=(), loose=False):
-        if state["left"] <= 0 or (should_stop and should_stop()):
-            return None
-        state["left"] -= 1
-        adv["searches"] += 1
-        old = it.get("links")
-        if links:
-            it["links"] = links
-        try:
-            q = ctx["build"](it, texts, loose)   # texts: the crafts added (a total they raise is searched as "mine or more")
-        finally:
-            it["links"] = old
-        if extra_filters:
-            q.setdefault("stats", []).append({"type": "and", "filters": extra_filters})
-        if ctx.get("craft_price"):   # rares: the cheapest crafted listing as good as this item, compared stat by stat
-            return ctx["craft_price"](q, texts, [f["id"] for f in extra_filters or []])
-        return price_query(q, league, rate, me)
-
-    def worth(price):
-        if base is None or price is None:
-            return None
-        return price - base - cost
-
-    # ---- link upgrade: same item with 6 links (4L / 5L items of the types that can be 6-linked)
-    if cls in LINK_CLASSES and it.get("links", 0) < 6:
-        r = run([], links=6)
-        if r is not None and r["low"] is None and ctx.get("can_loosen") and state["left"] > 0:  # nothing with every key stat: leave the least important out
-            r = run([], links=6, loose=True)
-            if r is not None:
-                r["partial"] = True
-        if r is not None:
-            adv["links"] = {"from": it.get("links", 0), "price": r["low"], "low": r["low"], "n": r["n"], "total": r["total"],
-                            "gain": (r["low"] - base) if (r["low"] is not None and base is not None) else None,
-                            "partial": r.get("partial", False), "link": r["link"]}
-    # ---- bench crafts
-    if it["rarity"] != "Rare" or it.get("corrupted"):
-        if it.get("corrupted"):
-            adv["notes"].append("corrupted item: it can't be crafted")
-        return adv
-    group = craft_group(cls)
-    if not group:
-        return adv
-    have = {k.lower() for k, _, _, _ in it["lines"]}
-    slots = {"prefix": 3 - it["prefixes"], "suffix": 3 - it["suffixes"]} if it.get("headers") else {"prefix": 1, "suffix": 1}
-    if not it.get("headers"):
-        adv["notes"].append("open affixes unknown (copy with Ctrl+Alt+C)")
-    left_crafts = max(0, 3 - it.get("crafted_n", 0))
-    if left_crafts == 0 or (slots["prefix"] <= 0 and slots["suffix"] <= 0):
-        adv["notes"].append("no free affix or craft slot")
-        return adv
-    cands = []
-    for text, side in CRAFT_WISHLIST[group]:
-        sid = craft_stat_id(text, cls)
-        if not sid or text in have or slots[side] <= 0 or not craft_relevant(text, it, cls):
-            continue
-        if text.endswith("resistance") and any(k.endswith("resistance") and k.split(" to ")[-1] == text.split(" to ")[-1] for k in have):
-            continue
-        cands.append((text, side, sid))
-    singles = []
-    for text, side, sid in cands[:max(0, state["left"] - 2)]:  # keep two searches for the combinations
-        r = run([{"id": sid}], texts=(text,))
-        if r is None:
-            break
-        singles.append({"label": CRAFT_LABEL.get(text, text), "side": side, "id": sid, "text": text,
-                        "price": r["low"], "n": r["n"], "total": r["total"], "net": worth(r["low"]), "link": r["link"]})
-    adv["crafts"] = sorted(singles, key=lambda c: (c["net"] is None, -(c["net"] or 0)))
-    good = [c for c in adv["crafts"] if c["net"] is not None and c["net"] > 0 and c["n"] >= 3]
-    # ---- combinations of the best singles (2 and 3 crafts), as long as the free affixes allow it
-    for size in (2, 3):
-        if size > left_crafts or len(good) < size or state["left"] <= 0:
-            continue
-        pick, need_slots = [], {"prefix": 0, "suffix": 0}
-        for c in good:
-            if need_slots[c["side"]] < slots[c["side"]]:
-                pick.append(c)
-                need_slots[c["side"]] += 1
-            if len(pick) == size:
-                break
-        if len(pick) < size:
-            continue
-        r = run([{"id": c["id"]} for c in pick], texts=tuple(c["text"] for c in pick))
-        if r is None:
-            break
-        adv["crafts"].append({"label": "+ " + " + ".join(c["label"].lstrip("+ ") for c in pick), "side": "combo", "id": None, "price": r["low"], "n": r["n"],
-                              "total": r["total"], "net": (r["low"] - base - cost * size) if (r["low"] is not None and base is not None) else None,
-                              "link": r["link"], "size": size})
-    return adv
+    return cls in CRAFT_CLASSES or CATEGORY.get(cls, "").startswith("weapon.")
 
 
 '''
@@ -931,8 +748,8 @@ _PARTS['poe_price_engine'] = r'''#!/usr/bin/env python3
      against those.
 
 Gems, divination cards and currency come from poe.ninja (no trade searches). Uniques also show poe.ninja's price.
-The trade-site connection, rate limits, league / divine rate, stat list, poe.ninja and the craft advisor come from the base part above.
-Craft advice (Ctrl+F) uses this engine's own "like yours" search and price (the old checker's pricing was removed 2026-11-10).
+The trade-site connection, rate limits, league / divine rate, stat list and poe.ninja come from the base part above.
+Craft advice (Ctrl+F) prices the item again with each fitting bench craft on it (see _advise).
 
 Use:  py -I poe_prices.py engine price item.txt      price an item copied with Ctrl+Alt+C and saved to a text file
       py -I poe_prices.py engine track 8             re-run up to 8 watched searches, record disappeared listings
@@ -1815,8 +1632,6 @@ def build(it, keys, mode, widen=1.0, need=None, near=False, also=None):
             lim = unique_min(e) or lim
         if e["kind"] == "enchant":   # a cluster jewel's size / type: exactly mine in every search
             lim = {"min": e["value"], "max": e["value"]} if e["value"] is not None else None
-        elif e.get("open") and lim and "max" in lim:
-            lim = {"min": lim["min"]}   # craft advice: a stat the tested craft raises is searched as "mine or more"
         if e["kind"] == "weapon":
             if not (e.get("soft") and need is not None):   # a bow's DPS is not required in the "any N of" searches
                 wf[e["weapon"]] = lim
@@ -1824,8 +1639,6 @@ def build(it, keys, mode, widen=1.0, need=None, near=False, also=None):
             for k, v in e["defs"].items():
                 one = dict(e, value=v)
                 af[k] = ceiling_min(one) if mode == "ceiling" else min_only(one) if mode == "min" else window(one, widen)
-                if e.get("open") and "max" in af[k]:
-                    af[k] = {"min": af[k]["min"]}
         else:
             f = [{"id": i, "value": lim} if lim else {"id": i} for i in e["ids"]]
             if e.get("options"):   # a choice stat: the stat id with the number of the choice
@@ -2170,25 +1983,217 @@ def _run(q, league, me, rate, fetch=10, enough=None):
 # ------------------------------------------------------------------------------------------------------------- 3. price
 DISAGREE = 3   # the ceiling under a third of the typical price: the two methods disagree, so the price is Low confidence
 
-# craft advice: which key stats a bench craft raises (those are searched as "mine or more" when the craft is tested, because an item
-# WITH the craft has more of that total than mine has now)
-CRAFT_RAISES = {"+# to maximum life": {"life"}, "+#% to fire resistance": {"eleres"}, "+#% to cold resistance": {"eleres"},
-                "+#% to lightning resistance": {"eleres"}, "+#% to chaos resistance": {"chaosres"},
-                "+# to maximum energy shield": {"es", "defence"}, "+# to all attributes": {"str", "dex", "int", "life"},
-                "adds # to # physical damage": {"pdps"}, "adds # to # fire damage": {"edps"}, "adds # to # cold damage": {"edps"},
-                "adds # to # lightning damage": {"edps"}, "#% increased attack speed": {"pdps", "edps"}, "#% increased spell damage": {"spelldmg"}}
+# ---- craft advisor (Ctrl+F), rewritten 2026-12-21. The old one searched for listings carrying the BENCH version of a mod: almost
+# nobody lists those (28 checks logged, 3 found enough to judge). Now my item is priced again as if the craft were on it, by the same
+# pricing as Ctrl+D, so any item with those stats counts and both prices are measured the same way.
+_1M = {"Claws", "Daggers", "Rune Daggers", "One Hand Swords", "Thrusting One Hand Swords", "One Hand Axes", "One Hand Maces", "Sceptres"}
+_2M = {"Staves", "Warstaves", "Two Hand Swords", "Two Hand Axes", "Two Hand Maces"}
+_1R, _2R = {"Wands"}, {"Bows"}
+_1H, _2H = _1M | _1R, _2M | _2R
+_WPN = _1H | _2H
+_JEWEL = {"Rings", "Amulets"}
+_ARM = {"Helmets", "Gloves", "Boots", "Body Armours", "Shields"}
+# the best bench craft of each kind: (family, box label, prefix / suffix, mod text with its roll range, item types, cost, who wants it).
+# Values and costs: poedb.tw/us/Crafting_Bench, read 2026-12-21; sides and rolls checked against items in the price log. One per
+# family is tested: fire + cold res and cold + lightning res are the same "total elemental res" to a buyer. There is no plain chaos
+# resistance craft. Who: "attack" / "spell" / "minion" = only on such an item; "dot" = only with a damage over time mod on it.
+BENCH = [
+    ("life", "Life", "prefix", "+({71-85}) to maximum Life", {"Body Armours"}, (4, "chaos"), None),
+    ("life", "Life", "prefix", "+({56-70}) to maximum Life", _ARM - {"Body Armours"}, (4, "alch"), None),
+    ("life", "Life", "prefix", "+({41-55}) to maximum Life", _JEWEL | {"Belts", "Quivers"}, (2, "alch"), None),
+    ("ele res", "All ele res", "suffix", "+({9-12})% to all Elemental Resistances", _JEWEL, (1, "chaos"), None),
+    ("ele res", "Fire + cold res", "suffix", "+({17-20})% to Fire and Cold Resistances", _ARM | {"Belts", "Quivers"}, (3, "chaos"), None),
+    ("ele res", "Cold + lightning res", "suffix", "+({17-20})% to Cold and Lightning Resistances", _ARM | {"Belts", "Quivers"}, (3, "chaos"), None),
+    ("ele res", "Fire res", "suffix", "+({21-28})% to Fire Resistance", _JEWEL, (1, "alch"), None),
+    ("ele res", "Cold res", "suffix", "+({21-28})% to Cold Resistance", _JEWEL, (1, "alch"), None),
+    ("chaos res", "Fire + chaos res", "suffix", "+({13-15})% to Fire and Chaos Resistances", _ARM | _JEWEL | {"Belts", "Quivers"}, (3, "chaos"), None),
+    ("chaos res", "Cold + chaos res", "suffix", "+({13-15})% to Cold and Chaos Resistances", _ARM | _JEWEL | {"Belts", "Quivers"}, (3, "chaos"), None),
+    ("speed", "Movement speed", "prefix", "({20-24})% increased Movement Speed", {"Boots"}, (4, "chaos"), None),
+    ("suppress", "Spell suppression", "suffix", "+({5-6})% chance to Suppress Spell Damage", {"Helmets", "Gloves", "Boots"}, (4, "chaos"), None),
+    ("suppress", "Spell suppression", "suffix", "+({8-10})% chance to Suppress Spell Damage", {"Body Armours", "Shields"}, (4, "chaos"), None),
+    ("es", "Energy shield", "prefix", "+({56-69}) to maximum Energy Shield", {"Body Armours", "Shields"}, (2, "chaos"), "es"),
+    ("es", "Energy shield", "prefix", "+({35-45}) to maximum Energy Shield", {"Helmets"}, (1, "alch"), "es"),
+    ("es", "Energy shield", "prefix", "+({26-30}) to maximum Energy Shield", _JEWEL, (2, "chaos"), "es"),
+    ("attack speed", "Attack speed", "suffix", "({7-12})% increased Attack Speed", {"Gloves", "Quivers", "Shields"}, (2, "chaos"), "attack"),
+    ("attack speed", "Attack speed", "suffix", "({16-20})% increased Attack Speed", _1M | _2M, (4, "exalted"), "attack"),
+    ("attack speed", "Attack speed", "suffix", "({11-13})% increased Attack Speed", _1R | _2R, (4, "exalted"), "attack"),
+    ("cast speed", "Cast speed", "suffix", "({27-32})% increased Cast Speed", {"Staves"}, (4, "exalted"), "spell"),
+    ("cast speed", "Cast speed", "suffix", "({18-21})% increased Cast Speed", {"Wands", "Sceptres", "Daggers", "Rune Daggers"}, (4, "exalted"), "spell"),
+    ("cast speed", "Cast speed", "suffix", "({6-9})% increased Cast Speed", {"Shields", "Amulets"}, (6, "alt"), "spell"),
+    ("phys %", "% physical damage", "prefix", "({100-129})% increased Physical Damage", _WPN, (4, "exalted"), "attack"),
+    ("flat phys", "Flat physical damage", "prefix", "Adds ({13-17}) to ({26-30}) Physical Damage", _1H, (4, "chaos"), "attack"),
+    ("flat phys", "Flat physical damage", "prefix", "Adds ({18-24}) to ({36-42}) Physical Damage", _2H, (4, "chaos"), "attack"),
+    ("flat ele", "Flat lightning damage", "prefix", "Adds ({6-8}) to ({100-113}) Lightning Damage", _1H, (4, "chaos"), "attack"),
+    ("flat ele", "Flat lightning damage", "prefix", "Adds ({10-14}) to ({162-197}) Lightning Damage", _2H, (4, "chaos"), "attack"),
+    ("flat ele", "Flat fire damage", "prefix", "Adds ({35-41}) to ({63-73}) Fire Damage", _1H, (4, "chaos"), "attack"),
+    ("flat ele", "Flat fire damage", "prefix", "Adds ({60-72}) to ({110-128}) Fire Damage", _2H, (4, "chaos"), "attack"),
+    ("flat ele", "Flat lightning damage", "prefix", "Adds ({1-5}) to ({41-48}) Lightning Damage to Attacks", _JEWEL, (2, "alch"), "attack"),
+    ("flat ele", "Flat lightning damage", "prefix", "Adds ({3-6}) to ({52-70}) Lightning Damage to Attacks", {"Quivers"}, (2, "alch"), "attack"),
+    ("flat ele", "Flat fire damage", "prefix", "Adds ({12-17}) to ({26-30}) Fire Damage to Attacks", _JEWEL, (2, "alch"), "attack"),
+    ("flat ele", "Flat fire damage", "prefix", "Adds ({19-23}) to ({37-42}) Fire Damage to Attacks", {"Quivers"}, (2, "alch"), "attack"),
+    ("ele attack", "% ele damage with attacks", "prefix", "({24-32})% increased Elemental Damage with Attack Skills", _WPN | {"Quivers", "Belts"}, (4, "alch"), "attack"),
+    ("spell damage", "Spell damage", "prefix", "({96-115})% increased Spell Damage", {"Staves"}, (4, "exalted"), "spell"),
+    ("spell damage", "Spell damage", "prefix", "({55-66})% increased Spell Damage", {"Wands", "Sceptres", "Daggers", "Rune Daggers"}, (4, "exalted"), "spell"),
+    ("crit", "Crit chance", "suffix", "({25-27})% increased Critical Strike Chance", _WPN, (4, "chaos"), "attack"),
+    ("crit", "Crit chance", "suffix", "({22-27})% increased Global Critical Strike Chance", {"Amulets", "Quivers"}, (1, "chaos"), "attack"),
+    ("crit", "Spell crit chance", "suffix", "({90-120})% increased Spell Critical Strike Chance", {"Staves"}, (3, "chaos"), "spell"),
+    ("crit", "Spell crit chance", "suffix", "({60-69})% increased Spell Critical Strike Chance", {"Wands", "Sceptres", "Daggers", "Rune Daggers"}, (3, "chaos"), "spell"),
+    ("crit multi", "Crit multiplier", "suffix", "+({25-28})% to Global Critical Strike Multiplier", _WPN, (4, "chaos"), None),
+    ("minion", "Minion damage", "prefix", "Minions deal ({67-81})% increased Damage", _2H, (4, "chaos"), "minion"),
+    ("minion", "Minion damage", "prefix", "Minions deal ({45-54})% increased Damage", _1H, (4, "chaos"), "minion"),
+] + [("dot " + d, d + " DoT multiplier", "suffix", "+({%s})%% to %s Damage over Time Multiplier" % (r, d), cl, (4, "chaos"), "dot")
+     for d in ("Chaos", "Physical", "Cold", "Fire") for r, cl in (("31-35", _2M), ("18-20", _1H | _2R))]
+SIX_LINK = {"fusing": 1500, "jewellers": 350}   # the bench's sure 6 links; the jeweller's only when it has fewer than 6 sockets
+MAX_CRAFT_SEARCHES = 5   # per Ctrl+F, on top of the price's own (your ~8 searches / 5 min)
 
 
-def open_for(keys, texts):
-    """The key stats, with those the given crafts raise marked 'open' (no upper limit in the search)."""
-    names = set()
-    for t in texts or ():
-        names |= CRAFT_RAISES.get(t, set())
-    return [dict(e, open=True) if (e.get("name") in names or e.get("weapon") in names or (e["kind"] == "defence" and "defence" in names)) else e
-            for e in keys]
+def bench_mods(text, group):
+    """A BENCH mod text as rolled mods (each roll in the middle of its range), in parse_mods' form."""
+    def mid(m):
+        lo, hi = (int(x) for x in m.group(1).split("-"))
+        return "%d(%d-%d)" % ((lo + hi) // 2, lo, hi)
+    out = parse_mods('{ Master Crafted Suffix Modifier "of Craft" }\n' + re.sub(r"\(\{(\d+-\d+)\}\)", mid, text))
+    return [dict(m, group=group) for m in out]
 
 
-def _check(text, league, rate, me=""):
+def with_craft(it, mods, text):
+    """(item, mods) as they would be with this bench craft on: the mod added, and the weapon's DPS / the piece's energy shield raised."""
+    it = dict(it, weapon=dict(it["weapon"]) if it.get("weapon") else None, defences=dict(it.get("defences") or {}))
+    new = bench_mods(text, max([m["group"] for m in mods] or [0]) + 1)
+    own = lambda key: sum(m["value"] or 0 for m in mods if m["kind"] in ("explicit", "crafted") and m["key"].lower() == key)
+    for m in new:
+        k, v, w = m["key"].lower(), m["value"], it["weapon"]
+        if w and it["class"] in WEAPON_CLASSES:
+            if k == "adds # to # physical damage":
+                w["pdps"] += v * (1 + own("#% increased physical damage") / 100) * 1.2 * w["aps"]   # x 1.2: see at_20_quality
+            elif re.match(r"^adds # to # (fire|cold|lightning) damage$", k):
+                w["edps"] += v * w["aps"]
+            elif k == "#% increased physical damage":
+                inc = own(k)
+                w["pdps"] *= (100 + inc + v) / (100 + inc)
+            elif k == "#% increased attack speed":
+                inc = own(k)
+                f = (100 + inc + v) / (100 + inc)
+                w.update(pdps=w["pdps"] * f, edps=w["edps"] * f, aps=w["aps"] * f)
+        elif it["class"] in ARMOUR and k == "+# to maximum energy shield":
+            inc = sum(m["value"] or 0 for m in mods if m["kind"] in ("explicit", "crafted") and "increased" in m["key"] and "energy shield" in m["key"].lower()
+                      and base.LOCAL_DEF.match(m["key"].lower()))
+            it["defences"]["es"] = int(round(it["defences"].get("es", 0) + v * (1.2 + inc / 100)))
+    return it, mods + new
+
+
+def same_key(a, b):
+    """Is this the same key stat (whatever its value)?"""
+    if a["kind"] != b["kind"]:
+        return False
+    return a.get("name") == b.get("name") if a["kind"] == "total" else a.get("weapon") == b.get("weapon") if a["kind"] == "weapon" else \
+        a["kind"] == "defence" or a.get("ids") == b.get("ids")
+
+
+def raised_keys(before, after):
+    """The key stats of `after` that `before` doesn't have, or has less of: what the craft adds."""
+    old = lambda k: next((o for o in before if same_key(o, k)), None)
+    return [k for k in after if k["kind"] != "defence_floor" and (old(k) is None or (k["value"] or 0) > (old(k)["value"] or 0) + 1e-6)]
+
+
+def craft_options(it, mods, role):
+    """The bench crafts that fit this item (a free prefix / suffix, not a mod it has, useful to its buyer), the one adding the most
+    first: [(BENCH entry, how much better the item gets)]."""
+    free = {"prefix": 3 - it["prefixes"], "suffix": 3 - it["suffixes"]}
+    text = " ".join(m["key"].lower() for m in mods)
+    groups = defaultdict(set)   # a mod blocks its own kind only: "+life" next to a "% armour, + life" hybrid is allowed
+    for m in mods:
+        if m["kind"] in ("explicit", "crafted"):
+            groups[m["group"]].add(m["key"].lower())
+    have = [frozenset(g) for g in groups.values()]
+    weapon = it["class"] in WEAPON_CLASSES
+    before, mine = key_stats(dict(it), mods, role)[0], stat_vector(dict(it), mods, role)
+    out, seen = [], set()
+    for b in BENCH:
+        family, _, side, mod, classes, _, who = b
+        if family in seen or it["class"] not in classes or free[side] <= 0:
+            continue
+        if who in ("attack", "spell", "minion") and role != who and not (weapon and role is None and who != "minion"):
+            continue   # jewellery / armour: only when its own mods say so; a weapon that could be either gets both
+        if who == "es" and not ((it.get("defences") or {}).get("es") or "energy shield" in text):
+            continue
+        if who == "dot" and not (("damage over time" in text or "damaging ailments" in text) and family[4:].lower() + " damage" in text):
+            continue   # the type of damage the item is already about, not all four
+        if frozenset(m["key"].lower() for m in bench_mods(mod, 0)) in have:
+            continue
+        it2, mods2 = with_craft(it, mods, mod)
+        if not raised_keys(before, key_stats(it2, mods2, role)[0]):
+            continue   # not a stat the search would ask for: it can't raise the price
+        gain = closeness(mine, stat_vector(it2, mods2, role))[1]
+        if gain > 0:
+            seen.add(family)
+            out.append((b, gain))
+    return sorted(out, key=lambda x: -x[1])
+
+
+def craft_cost(cost, league, rate):
+    """{currency: amount} in chaos, or None when a price is missing (poe.ninja down)."""
+    rates = dict(currency_chaos(league), divine=rate)
+    return round(sum(n * rates[c] for c, n in cost.items()), 1) if all(c in rates for c in cost) else None
+
+
+def _advise(out, league, rate, me="", budget=MAX_CRAFT_SEARCHES, should_stop=None):
+    """What a 6-link and each fitting bench craft would add to this item's price, after what the bench charges."""
+    ctx, base_price = out.get("_ctx") or {}, out.get("suggested_chaos")
+    adv = {"base": base_price, "crafts": [], "links": None, "notes": [], "searches": 0, "untested": 0}
+    if not ctx or base_price is None:
+        return adv
+    it, mods, role = ctx["it"], ctx["mods"], ctx["role"]
+    if out.get("at_least"):
+        adv["notes"].append("the item's own price is only a minimum, so the real gain may be smaller")
+
+    def price(**k):
+        left = budget - adv["searches"]
+        if left <= 0 or (should_stop and should_stop()):
+            return None
+        o = _check(out["_text"], league, rate, me, limit=min(2, left), **k)
+        adv["searches"] += len(o["searches"])
+        p = o.get("suggested_chaos") if o.get("_sure") else None   # only from listings as good as (or close to) the crafted item
+        return {"price": p, "n": o.get("_n", 0) if p is not None else 0, "total": o["total"], "link": o["link"]}
+
+    fixed = it.get("corrupted") or it.get("mirrored")
+    if it["class"] in base.LINK_CLASSES and it.get("links", 0) < 6 and not fixed:
+        cost = craft_cost({c: n for c, n in SIX_LINK.items() if c == "fusing" or it.get("sockets", 0) < 6}, league, rate)
+        r = price(six=True)
+        if r:
+            adv["links"] = dict(r, **{"from": it.get("links", 0), "cost": cost,
+                                      "net": r["price"] - base_price - cost if r["price"] is not None and cost is not None else None})
+    if it["rarity"] != "Rare":
+        return adv
+    if fixed:
+        adv["notes"].append("%s item: it can't be crafted" % ("corrupted" if it.get("corrupted") else "mirrored"))
+    elif not base.craft_group(it["class"]):
+        pass
+    elif not it.get("headers"):
+        adv["notes"].append("open affixes unknown (copy with Ctrl+Alt+C)")
+    elif it.get("crafted_n"):
+        # one bench craft per item, unless "Can have up to 3 Crafted Modifiers" is on it (a suffix, 2 divine)
+        adv["notes"].append("it already has a bench craft: a new one would replace it")
+    elif it["prefixes"] >= 3 and it["suffixes"] >= 3:
+        adv["notes"].append("no free prefix or suffix")
+    else:
+        todo = craft_options(it, mods, role)
+        if not todo:
+            adv["notes"].append("no bench craft that fits would raise its price")
+        for i, (b, _) in enumerate(todo):
+            r = price(craft=b[3])
+            if r is None:
+                adv["untested"] = len(todo) - i
+                break
+            cost = craft_cost({b[5][1]: b[5][0]}, league, rate)
+            adv["crafts"].append(dict(r, label=b[1], side=b[2], cost=cost, cost_text="%d %s" % b[5],
+                                      net=r["price"] - base_price - (cost or 0) if r["price"] is not None else None))
+        adv["crafts"].sort(key=lambda c: (c["net"] is None, -(c["net"] or 0)))
+    return adv
+
+
+def _check(text, league, rate, me="", craft=None, six=False, limit=None):
+    """Price an item. For craft advice: craft = a BENCH mod text to price it with, six = as a 6-link, limit = at most this many searches."""
     if re.search(r"^Rarity:\s*Gem\s*$", text, re.M):
         return dict(base.gem_check(text, league, rate), _text=text)
     if re.search(r"^Rarity:\s*(Divination Card|Currency)\s*$", text, re.M) or re.search(r"^Item Class:\s*(Divination Cards|Stackable Currency)", text, re.M):
@@ -2200,8 +2205,18 @@ def _check(text, league, rate, me=""):
     base.at_20_quality(it)
     mods = parse_mods(text)
     role = build_type(it, mods)
+    if six:
+        it["links"] = it["sockets"] = 6
     it["foulborn_mods"] = {base.mod_text(m["line"]) for m in mods if m.get("foulborn")}   # for poe.ninja's price of this version
     keys, ignored, dead = key_stats(it, mods, role)
+    crafted_key, it0, mods0 = None, it, mods
+    if craft:
+        before = keys
+        it, mods = with_craft(it, mods, craft)
+        keys, ignored, dead = key_stats(it, mods, role)
+        # when a search may miss one stat, it is never the crafted one: that would price the item as it is now
+        crafted_key = next((k for k in raised_keys(before, keys) if k["kind"] in ("mod", "total")), None)
+    full = lambda: limit is not None and len(found) >= limit
     mine = {a.strip().lower() for a in me.split(",") if a.strip()}
     unique = it["rarity"] == "Unique"
     # ---- RARES (eighth review, 2026-12-11): searched the way Awakened PoE Trade ticks stats - every stat that matters (up to
@@ -2228,22 +2243,22 @@ def _check(text, league, rate, me=""):
         for need in (k_mods - 1, k_mods - 2):
             # never fewer than 2 stats without DPS / defences / a fractured mod / an enchant to anchor it - except a 2-stat ring /
             # belt / jewel, which gets "either one" (review, 2026-12-11: it had no fallback at all, and no price when A found 0)
-            if got >= MIN_LIKE or need < (1 if (hard or k_mods == 2) else 2) or (need == k_mods - 2 and k_mods < 3):
+            if full() or got >= MIN_LIKE or need < (1 if (hard or k_mods == 2) else 2) or (need == k_mods - 2 and k_mods < 3):
                 break
-            q = build(it, keys, "min", need=need)
+            q = build(it, keys, "min", need=need, also=crafted_key)
             partial[id(q)] = need
             got = go(q, "any %d of the %d key stats%s" % (need, k_mods, " (always with %s)" % mod_keys[0]["label"] if need >= 2 else ""), enough=10)
         # few found, and every one of them FAR better than mine (Pain Paw, 2026-12-17: gloves with both flat fire mods - 7 listed,
         # 70c-970c, each 60-90% better; priced 50c, a third under the cheapest, while gloves like it without the minor flat fire
         # sell for a few chaos): nothing near mine to compare with, so also look at "any K-1" (one extra search, only then)
-        if len(found) == 1 and k_mods >= 3 and 0 < got <= FEW_FAR and all_far_better(it, mods, role, found[0][1]):
-            q = build(it, keys, "min", need=k_mods - 1)
+        if not full() and len(found) == 1 and k_mods >= 3 and 0 < got <= FEW_FAR and all_far_better(it, mods, role, found[0][1]):
+            q = build(it, keys, "min", need=k_mods - 1, also=crafted_key)
             partial[id(q)] = k_mods - 1
             go(q, "any %d of the %d key stats (all found were far better than yours)" % (k_mods - 1, k_mods), enough=10)
         # "any K-1" found plenty, but every one fetched (the cheapest) lacks the SAME important stat of mine: they are the weaker
         # group, and the ones missing something else never got fetched (Corpse Urge, 2026-12-18: 972 boots, the 10 cheapest all
         # without the Shaper ailment avoidance at 1c; with it, missing the regen, from 10c). One more search with that stat required.
-        if len(found) >= 2 and partial.get(id(found[-1][5])) == k_mods - 1 and found[-1][0] > len(found[-1][1]) and k_mods >= 3:
+        if not full() and len(found) >= 2 and partial.get(id(found[-1][5])) == k_mods - 1 and found[-1][0] > len(found[-1][1]) and k_mods >= 3:
             try:
                 mv = stat_vector(it, mods, role)
                 miss = set()
@@ -2261,7 +2276,7 @@ def _check(text, league, rate, me=""):
                 partial[id(q)] = k_mods - 1
                 go(q, "any %d of the %d key stats (always with %s and %s)" % (k_mods - 1, k_mods, mod_keys[0]["label"], req["label"]), enough=10)
         frac_keys = [k for k in keys if k.get("fractured")]
-        if not any(f[1] for f in found) and frac_keys:
+        if not full() and not any(f[1] for f in found) and frac_keys:
             # still nothing for a fractured item: the same fractured mod (+ DPS / defences) is what a crafter compares
             base_keys = [k for k in keys if k.get("fractured") or k["kind"] in ("weapon", "defence")]
             q = build(it, base_keys, "min")
@@ -2291,7 +2306,7 @@ def _check(text, league, rate, me=""):
         for idx, (widen, ks) in enumerate(steps):
             # at most 3 searches here (+ the ceiling): a unique with 4+ rolls and a corruption implicit could cost 6 (eleventh
             # review, 2026-12-11). Tight found nothing: "wider, same rolls" rarely finds any - go straight to one roll fewer.
-            if len(found) >= 3:
+            if len(found) >= 3 or full():
                 break
             if idx == 1 and found[0][0] == 0 and len(steps) > 2:
                 continue
@@ -2308,7 +2323,7 @@ def _check(text, league, rate, me=""):
         # one sells for (Painseeker, 2026-12-17: 7 found, 10c / 33c / 243c..., priced 35c; 944 listed at 1c, copies with rolls
         # near mine 1-2c). Also look at rolls NEAR mine (the usual window, one extra search, only then): the cheaper one prices it
         near_used = False
-        if best is found[0] and 0 < best[0] < UNIQUE_THIN and keys:
+        if not full() and best is found[0] and 0 < best[0] < UNIQUE_THIN and keys:
             qn = build(it, keys, "like", 1.0, near=True)
             if qn != found[0][5]:
                 tn, ln, sn = run(qn, league, mine, rate, fetch=20, enough=10)
@@ -2323,7 +2338,7 @@ def _check(text, league, rate, me=""):
         # uniques: the same search again) or the price already came from the tight search with every roll
         # (tight found only 3-4: still checked against better copies - twelfth review). Not after "rolls near yours" either:
         # the tight search already was the copies as good or better, and they are dearer
-        if keys and not near_used and not (best is found[0] and len(best[1]) >= MIN_LIKE):
+        if keys and limit is None and not near_used and not (best is found[0] and len(best[1]) >= MIN_LIKE):
             ceiling = run(build(it, keys, "ceiling"), league, mine, rate, fetch=10)[1]
         else:
             ceiling = []
@@ -2457,7 +2472,7 @@ def _check(text, league, rate, me=""):
         # flat lightning and kill-damage, priced for their other mods; plain ones like it sell for a few chaos). One extra
         # search, my most important stat alone, and the floor is the cheapest of all of them. FLOOR_CHECK=0 = the old behaviour.
         weak_n = len([l for l in pool.values() if l.get("lacks_top")])
-        if (judged and judged.get("floor") and judged["price"] >= FLOOR_CHECK_MIN and weak_n < FLOOR_CHECK_FEW
+        if (not full() and judged and judged.get("floor") and judged["price"] >= FLOOR_CHECK_MIN and weak_n < FLOOR_CHECK_FEW
                 and new_flow and mod_keys and os.environ.get("FLOOR_CHECK") != "0"):
             top_keys = [k for k in keys if k is mod_keys[0] or k.get("must") or k.get("fractured")
                         or (k["kind"] in ("weapon", "defence", "enchant", "defence_floor") and not k.get("soft"))]
@@ -2487,12 +2502,8 @@ def _check(text, league, rate, me=""):
     if by_close:
         use = sorted(use, key=adj)
     typical = statistics.median(adj(l) for l in use[:3]) if use else None
-    # the same middle as LISTED (no adjustment): craft advice compares it with listed prices of crafted items (review, 2026-12-10)
+    # the same middle as LISTED (no adjustment), for the "one close match is listed at" text
     raw_typical = statistics.median(l["chaos"] for l in use[:3]) if use else None
-    # craft advice compares the CHEAPEST like yours with the cheapest like yours WITH the craft (both as listed). The middle of 3
-    # blew up when only a few, much stronger items had the craft (Glyph Saw, 2026-12-13: "+ added phys" showed ~50c from 4
-    # far better swords; the cheapest of them was 4c)
-    raw_low = min(l["chaos"] for l in use) if use else None
     price, source = typical, "middle of the 3 cheapest like yours" + (" (each adjusted for being a bit better or worse than yours)" if by_close else "")
     # fewer than 3: the median of 2 is just their average, which means nothing when they are far apart (Maelstrom Branch: close
     # matches at 1c and 149c gave 75c, while 777 similar staves were listed from 1c). The cheapest one is what a buyer pays.
@@ -2589,7 +2600,6 @@ def _check(text, league, rate, me=""):
     if good:
         # the price: the cheapest listing as good as mine, as listed (mine is worth at most that). Not skipped however cheap:
         # every search is instant buyout, so it is a real sale anyone can make (your call, 2026-12-11)
-        # (craft advice uses raw_low, the cheapest like yours as listed, against the cheapest crafted one: see raw_low above)
         for l in like + ceiling + good + cl:   # + cl: a weaker cap from the K-1 / K-2 searches is in none of the others (review 1.0.39)
             for k in ("used", "cap", "more_mods", "why"):
                 l.pop(k, None)
@@ -2679,7 +2689,7 @@ def _check(text, league, rate, me=""):
             for k in ("used", "cap", "more_mods", "why"):
                 l.pop(k, None)
         use, price, typical, capped, ceil = judged["used"], judged["price"], judged["price"], False, None
-        raw_typical = raw_low = typical
+        raw_typical = typical
         notes = []
         if judged.get("floor"):
             source = "at least %s: nothing listed has all your important stats - items missing one of them go for %s" % (
@@ -2728,41 +2738,6 @@ def _check(text, league, rate, me=""):
     # (new rare search: the ceiling IS the first search's listings - logged once)
     fetched = [(i, l) for i, f in enumerate(found) for l in f[1]] + ([] if new_flow else [("ceiling", l) for l in ceiling])
     ring_sockets = socketed_jewellery(it)
-    craft_price = None
-    if new_flow and mine_vec:
-        # craft advice (Ctrl+F): what this item WITH a craft (or 6 links) sells for = the cheapest crafted listing as good as mine
-        # on my stats, compared stat by stat as the price is - but not far stronger than mine: a much better item that happens to
-        # have the craft is no price for mine (Glyph Saw, 2026-12-13: "+ added phys" showed ~50c, then ~20c, from 4 swords with
-        # ~25% attack speed and up to 4x its physical DPS). The stats the craft raises are left out of the comparison on both sides.
-        def craft_price(q, texts=(), sids=()):
-            raised = set()
-            for t in texts or ():
-                raised |= CRAFT_RAISES.get(t, set())
-            nums = {s.split("stat_")[-1] for s in sids or ()}
-
-            def drop(v):
-                return {k: x for k, x in v.items() if not ((k[0] in ("total", "weapon") and k[1] in raised)
-                                                          or (k[0] == "defence" and "defence" in raised) or (k[0] == "mod" and k[1] in nums))}
-            m = drop(mine_vec)
-            n_all, ls, csid = run(q, league, mine, rate, fetch=20)
-            ok = []
-            for l in ls:
-                li = l.get("item")
-                if not (m and li):
-                    continue
-                try:
-                    tv = drop(stat_vector(listing_it(it, li), listing_mods(li), role))
-                    w, b = closeness(m, tv)
-                    if w <= GOOD and b <= FAR_BETTER and not lacks_top(m, tv):
-                        ok.append(l["chaos"])
-                except Exception:
-                    continue
-            ok.sort()
-            return {"total": n_all, "n": len(ok), "low": base.tidy(ok[0], rate) if ok else None, "fair": None,
-                    "link": "%s/trade/search/%s/%s" % (base.BASE, urllib.parse.quote(league), csid)}
-    # the item's own price for craft advice: with craft_price, the price itself (the cheapest as good as mine), so both sides
-    # are measured the same way; otherwise the cheapest like yours as listed
-    like_base = price if (craft_price and good and price is not None) else raw_low
     wq, wl = watch_list(found, watch_q, watch_seen)   # what `track` re-checks: rares only listings close to mine
     out = {"_fetched": fetched, "_keys": [e["label"] for e in keys],
            # for the box: each key stat with its tier, and whether it was searched (False = left out to find enough items)
@@ -2775,15 +2750,9 @@ def _check(text, league, rate, me=""):
            "ignored": [e["label"] for e in ignored if not (ring_sockets and SOCKET_LINE.match(e["label"]))],
            "link": "%s/trade/search/%s/%s" % (base.BASE, urllib.parse.quote(league), sid), "level": "engine | " + "; ".join(trail),
            "searches": [(t, 0) for t in trail], "open_affixes": base.open_affixes(it), "role": role, "_text": text,
-           # for craft advice (Ctrl+F): this item, its "like yours" search (plus the crafts tested) and what items like it are listed for
-           "_ctx": {"engine": True, "it": it, "can_loosen": len(used_keys) >= 3,
-                    "like_price": base.tidy(like_base, rate) if like_base is not None else None, "craft_price": craft_price,
-                    # craft advice searches the same way the price was found (new rare search: min-only)
-                    # ...including "any K-1 of them" when that is where the price came from (twelfth review: the full search was
-                    # stricter than the price's own, found too few, and gave no advice)
-                    "build": lambda it2, texts=(), loose=False, _need=partial.get(id(like_q)): build(
-                        it2, open_for(drop_least(used_keys, 1) if loose else used_keys, texts), "min" if new_flow else "like", widen,
-                        need=(max(1, _need - 1) if loose else _need) if (new_flow and _need) else None)},
+           # for craft advice (Ctrl+F): this item as it is, and whether the price is from listings truly comparable with it
+           "_ctx": {"it": it0, "mods": mods0, "role": role}, "_sure": bool(good or by_close) if new_flow else not left_out,
+           "_n": len(good) or len(close) if new_flow else len(like),
            # `track` takes a listing that disappeared as sold: only true for instant buyout (an in-person one goes when its seller logs off)
            # w / b: how each compared with mine, so `eval` can score the price only against listings close to mine
            "_watch": {"query": wq, "seen": [dict({"id": l["id"], "chaos": l["chaos"]}, **({"w": l["worse"], "b": l["better"]} if "worse" in l else {}))
@@ -3204,16 +3173,16 @@ def check(text, league, *args, **kwargs):
 
 
 def advise(out, league, *args, **kwargs):
-    """Craft advice (Ctrl+F): the base's craft advisor, run on this engine's own search and price for the item (no second pricing)."""
+    """Craft advice (Ctrl+F), logged: see _advise."""
     t0 = time.time()
     try:
-        adv = base._advise(out, league, *args, **kwargs)
+        adv = _advise(out, league, *args, **kwargs)
     except Exception as e:
         _log({"kind": "craft_error", "error": str(e), "name": out.get("name")})
         raise
     _log({"kind": "craft", "name": out.get("name"), "base_price": adv.get("base"), "searches": adv.get("searches"),
           "links": {k: v for k, v in (adv.get("links") or {}).items() if k != "link"},
-          "crafts": [{k: c.get(k) for k in ("label", "price", "net", "n", "total")} for c in adv.get("crafts", [])],
+          "crafts": [{k: c.get(k) for k in ("label", "price", "cost", "net", "n", "total")} for c in adv.get("crafts", [])], "untested": adv.get("untested"),
           "notes": adv.get("notes"), "seconds": round(time.time() - t0, 1)})
     return adv
 
@@ -3469,6 +3438,8 @@ def cli():
             sys.exit("Could not read today's chaos-per-divine rate for %s and none is saved from before - try again in a minute" % lg)
         o = check(open(sys.argv[2], encoding="utf-8").read(), lg, r, ACCOUNTS)
         print(json.dumps({k: v for k, v in o.items() if not k.startswith("_")}, indent=1, ensure_ascii=False, default=str)[:6000])
+        if "--craft" in sys.argv:
+            print(json.dumps(advise(o, lg, r, ACCOUNTS), indent=1, ensure_ascii=False))
     elif cmd == "track":
         track(int(sys.argv[2]) if len(sys.argv) > 2 else 8)
     elif cmd == "eval":
@@ -3506,7 +3477,7 @@ DEFAULTS = {
     "auto_close_seconds": 60,
     "auto_rate": True,                # look up today's chaos-per-divine rate from the trade site; the last rate read is saved and used if a lookup fails
     "rate_refresh_minutes": 30,
-    "craft_advisor": False,           # after the price, check which bench crafts / 6-link upgrade are worth doing (about 40 s, extra searches)
+    "craft_advisor": False,           # after the price, check which bench crafts / 6-link upgrade are worth doing (10-20 s, extra searches)
     "track_sales": True,              # in the background, re-run past checks' searches (1 every few minutes, only while you aren't checking)
                                       # to see which listings sold: engine_sales.jsonl, scored with `eval`
 }
@@ -3647,36 +3618,45 @@ def build_content(out, rate):
     return c
 
 
-def build_advice(adv, rate, cost=0):
-    """Lines (text, colour) for the craft-advisor section: what each craft (or 6-link upgrade) adds to the value of the item."""
-    lines = []
-    base = adv.get("base")
+SURE_CRAFT = 5   # a craft priced from fewer listings than this is only a "maybe" (2026-12-21: 3 sellers asking 232c+ for a chest like a
+                 # 2c one with fire + chaos res; what a few ask isn't what it sells for). 5 = what a High confidence price needs
+
+
+def build_advice(adv, rate):
+    """Lines (text, colour) for the craft-advisor section: what each bench craft or a 6-link adds to the price, after its cost."""
+    lines, base = [], adv.get("base")
+    worth = lambda net: net >= max(3, 0.1 * (base or 0))   # a chaos or two isn't worth the trip to the bench
+    few = lambda n: "" if n >= SURE_CRAFT else "  (maybe: only %d listed)" % n
     lk = adv.get("links")
     if lk:
         if lk["price"] is None:
-            lines.append(("%dL -> 6L: no 6-link items with these stats listed (%d found), can't judge" % (lk["from"], lk["total"]), DIM))
+            lines.append(("6-link: nothing comparable listed, can't judge", DIM))
+        elif lk["net"] is None:
+            lines.append(("6-link: sells ~%s, minus about 1500 fusings%s" % (fmt_price(lk["price"], rate), few(lk["n"])), DIM))
         else:
-            gain = lk["gain"]
-            lines.append(("6 LINKS: sells ~%s%s%s" % (fmt_price(lk["price"], rate), ("  (%s%s)" % ("+" if gain >= 0 else "-", fmt_price(abs(gain), rate))) if gain is not None else "",
-                                                       "  one mod fewer" if lk.get("partial") else ""), GREEN if (gain or 0) > 0 else DIM))
+            ok = worth(lk["net"])
+            lines.append(("6-link: sells ~%s, costs ~%s: %s%s" % (fmt_price(lk["price"], rate), fmt_price(lk["cost"], rate),
+                          "+" + fmt_price(lk["net"], rate) if ok else "not worth it", few(lk["n"])),
+                          DIM if not ok else GREEN if lk["n"] >= SURE_CRAFT else WARN))
     crafts = adv.get("crafts", [])
-    gains = sorted((c for c in crafts if c.get("price") is not None and c["n"] >= 3 and c.get("net") is not None and c["net"] > 0), key=lambda c: -c["net"])
-    for c in gains[:8]:
-        net = c["net"]
-        lines.append(("%s: sells ~%s  (+%s)" % (c["label"], fmt_price(c["price"], rate), fmt_price(net, rate)), GREEN if net >= max(10, 0.15 * (base or 0)) else WARN))
-    for c in crafts:
-        if base is None and c.get("price") is not None and c["n"] >= 3:
-            lines.append(("%s: sells ~%s" % (c["label"], fmt_price(c["price"], rate)), FG))
-    if crafts and not gains and base is not None:
-        lines.append(("None of the %d crafts tested adds value for this item" % len([c for c in crafts if c.get("side") != "combo"]), DIM))
-    thin = len([c for c in crafts if c.get("price") is None or c["n"] < 3])
-    if thin:
-        lines.append(("%d craft%s had too few listings to judge" % (thin, "s" if thin > 1 else ""), DIM))
+    judged = [c for c in crafts if c.get("price") is not None]
+    gains = [c for c in judged if worth(c["net"])]
+    for c in sorted(gains, key=lambda c: (c["n"] < SURE_CRAFT, -c["net"])):
+        cost = "costs %s" % (c["cost_text"] if c["cost"] is None or c["cost"] >= 1 else "under 1c")
+        lines.append(("%s (%s): sells ~%s, %s: +%s%s" % (c["label"], c["side"], fmt_price(c["price"], rate), cost, fmt_price(c["net"], rate), few(c["n"])),
+                      GREEN if c["n"] >= SURE_CRAFT else WARN))
+    if judged and not gains:
+        lines.append(("Not worth crafting: %s add%s little or nothing" % (", ".join(c["label"] for c in judged), "s" if len(judged) == 1 else ""), DIM))
+    elif len(judged) > len(gains):
+        lines.append(("Little or no gain: " + ", ".join(c["label"] for c in judged if c not in gains), DIM))
+    blind = [c["label"] for c in crafts if c.get("price") is None]
+    if blind:
+        lines.append(("Nothing comparable listed with: " + ", ".join(blind), DIM))
+    if adv.get("untested"):
+        lines.append(("%d weaker option%s not tested (search limit)" % (adv["untested"], "s" if adv["untested"] > 1 else ""), DIM))
     for n in adv.get("notes", []):
-        lines.append((n, DIM))
-    if not lines:
-        lines.append(("No craft or link upgrade to check for this item", DIM))
-    return lines
+        lines.append((n[:1].upper() + n[1:], DIM))
+    return lines or [("No craft or link upgrade to check for this item", DIM)]
 
 
 # ---------------------------------------------------------------- Windows helpers
@@ -4242,9 +4222,9 @@ if __name__ == "__main__":
 # PART: poe_craft_overlay  (was poe_craft_overlay.py)
 # ========================================================================================================================
 _PARTS['poe_craft_overlay'] = r'''#!/usr/bin/env python3
-"""PoE CRAFT overlay for Windows. Hover over an item and press Ctrl+F: the box shows which bench crafts (up to 3 together) and which
-6-link upgrade would add the most value to THAT item, and how much each is worth, based on similar items for sale with those stats.
-It takes about 40 seconds (several searches), which is why it is separate from the quick price overlay (poe_overlay.py, Ctrl+D).
+"""PoE CRAFT overlay for Windows. Hover over an item and press Ctrl+F: the box shows which bench craft, or a 6-link, would add
+the most to the price of THAT item after its cost: the item is priced again as if the craft were on it.
+It takes 10-20 seconds (up to 5 searches), which is why it is separate from the quick price overlay (poe_overlay.py, Ctrl+D).
 You can run both at the same time: Ctrl+D = price, Ctrl+F = craft advice.
 
 Put it in the SAME folder as poe_overlay.py, poe_price_engine.py and poe_price_engine_base.py.   Run:  python poe_craft_overlay.py
@@ -4271,14 +4251,14 @@ class CraftApp(ov.App):
             self.box(out, [("Nothing to check for this item", ov.DIM)], "")
             return
         self.base_out = out
-        self.box(out, [("Checking crafts and links... (about 40 seconds)", ov.DIM)], "")
+        self.box(out, [("Checking crafts and links... (10-20 seconds)", ov.DIM)], "")
         self.start_advice(out, token)
 
     def on_advice(self, adv):
         out = getattr(self, "base_out", {})
         base = adv.get("base")
-        note = ("Value added compared with similar items as they are now (~%s)" % ov.fmt_price(base, self.rate)) if base else \
-               "No similar items found as they are now, so only the crafted prices are shown"
+        note = "Worth ~%s as it is now. Gains are after the bench cost." % ov.fmt_price(base, self.rate) if base else \
+               "This item has no price as it is now, so crafts can't be compared"
         self.box(out, ov.build_advice(adv, self.rate), note)
 
 
