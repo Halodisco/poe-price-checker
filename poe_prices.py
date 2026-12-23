@@ -19,7 +19,7 @@ Each part below is the code of one former file. THIS file is the one to edit: th
 """
 import os, subprocess, sys, types
 
-VERSION = "1.0.50"
+VERSION = "1.0.51"
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 _PARTS = {}
@@ -354,6 +354,10 @@ def parse_item(text):
     it["foulborn"] = it["rarity"] == "Unique" and it["name"].startswith("Foulborn ")
     if it["foulborn"]:
         it["name"] = it["name"][len("Foulborn "):]
+    # Vestigial uniques (Legion's Crystal of Permutation): "Vestigial <base>" on the base line, with an implicit from another unique
+    it["vestigial"] = it["rarity"] == "Unique" and it["base"].startswith("Vestigial ")
+    if it["vestigial"]:
+        it["base"] = it["base"][len("Vestigial "):]
     # weapon stats: searched as DPS filters instead of separate damage / attack speed mods
     pairs = lambda l: [(float(a), float(b)) for a, b in re.findall(r"(\d+(?:\.\d+)?)-(\d+(?:\.\d+)?)", l.split(":", 1)[1])]
     phys = ele = 0.0
@@ -519,21 +523,68 @@ def ninja_mod_lines(line):
     return {mod_text(x) for m in line.get("mutatedModifiers") or [] for x in (m.get("text") or "").split("\n") if x.strip()}
 
 
+def line_pattern(line):
+    """One poe.ninja mod line as a pattern an item's line can be tested with: rolled "(24-32)" = any number, fixed numbers exact."""
+    n = r"-?\d+(?:\.\d+)?"
+    parts = re.split(r"\(%s-%s\)" % (n, n), line.strip().lower())
+    return re.compile(n.join(re.escape(p) for p in parts) + r"\Z")
+
+
+def plain_line(line):
+    """An item's mod line as poe.ninja would show it for one copy: "35(30-39)% chance" -> "35% chance"."""
+    n = r"-?\d+(?:\.\d+)?"
+    return re.sub(r"(?<=\d)\(%s-%s\)" % (n, n), "", re.sub(r"\s+\u2014 Unscalable Value$", "", line.strip())).lower()
+
+
+def version_lines(entries):
+    """What tells the versions of a unique apart (Bubonic Trail: "Has 2 Abyssal Sockets" / "Has 1 Abyssal Socket"): for each
+    poe.ninja entry, its explicit lines that not every other entry has too (rolled ranges don't count as a difference)."""
+    n = r"-?\d+(?:\.\d+)?"
+    texts = []
+    for l in entries:
+        ls = [x.strip() for m in l.get("explicitModifiers") or [] for x in (m.get("text") or "").split("\n") if x.strip()]
+        texts.append({re.sub(r"\(%s-%s\)" % (n, n), "(#)", x).lower(): x for x in ls})
+    known = [set(d) for d in texts if d]   # (an entry poe.ninja has no mod lines for says nothing about the others)
+    shared = set.intersection(*known) if known else set()
+    return [[x for k, x in d.items() if k not in shared] for d in texts]
+
+
+def same_version(it, entries):
+    """The entries that are the same version as mine. One entry, or all alike: those. None recognised: [] - never a guess, versions
+    can be 100,000 times apart (Voices with 7 passives 1c, with 1 passive 297,000c)."""
+    if len(entries) < 2:
+        return entries
+    mine = [plain_line(x) for x in it.get("mod_lines") or []]
+    best, out = 0, []
+    diff = version_lines(entries)
+    if not any(diff):
+        return entries
+    for l, lines in zip(entries, diff):
+        if lines and all(any(line_pattern(x).match(y) for y in mine) for x in lines):
+            if len(lines) > best:
+                best, out = len(lines), []
+            if len(lines) == best:
+                out.append(l)
+    return out
+
+
 def ninja_unique(it, league):
     """poe.ninja's line for this unique (same name and base, same 5L / 6L), or None. Its price is for any rolls."""
     links = it.get("links", 0) if it["class"] in LINK_CLASSES and it.get("links", 0) >= 5 else 0
     name = ("Foulborn " if it.get("foulborn") else "") + it["name"]   # poe.ninja keeps the Foulborn ones under their own name
     for typ in NINJA_UNIQUE_TYPES:
         found = [l for l in ninja_lines(league, typ) if l.get("name") == name and l.get("baseType") == it["base"]
-                 and (l.get("links") or 0) == links and (l.get("count") or 0) >= NINJA_MIN_COUNT]
+                 and (l.get("links") or 0) == links]
         if found and it.get("foulborn"):
             # priced per Foulborn mod: only the variant with exactly my Foulborn mod(s), a wrong one could be far off (2026-12-21)
             found = [l for l in found if it.get("foulborn_mods") and ninja_mod_lines(l) == it["foulborn_mods"]]
             if not found:
                 return None
         if found:
-            plain = [l for l in found if not l.get("variant")] or found   # the normal version before special variants
-            return dict(max(plain, key=lambda l: l.get("listingCount") or 0), _type=typ)
+            # the version is chosen among ALL entries, then a rarely seen one is dropped: never another version's price instead
+            versions = len(found) > 1 and any(version_lines(found))
+            found = [l for l in same_version(it, found) if (l.get("count") or 0) >= NINJA_MIN_COUNT]
+            return dict(max(found, key=lambda l: l.get("listingCount") or 0), _type=typ, _versions=versions) if found else None
     return None
 
 
@@ -545,9 +596,14 @@ def add_ninja(out, it, league, rate):
     if not nl:
         return out
     c = nl["chaosValue"]
+    if it.get("vestigial"):
+        # poe.ninja has no Vestigial prices: the normal copy's price is only shown, never used
+        out["notes"] = "; ".join(x for x in (out.get("notes"), "poe.ninja: %s for a normal copy, without the Vestigial implicit" % (
+            ("%g div" % round(c / rate, 2)) if c >= rate else "%gc" % round(c))) if x)
+        return out
     out["ninja_chaos"] = c
     note = "poe.ninja: %s for this %s with any rolls (%d listed)" % (("%g div" % round(c / rate, 2)) if c >= rate else "%gc" % round(c),
-                                                                      "Foulborn version" if it.get("foulborn") else "unique", nl.get("listingCount") or 0)
+                                                                      "Foulborn version" if it.get("foulborn") else "version" if nl.get("_versions") else "unique", nl.get("listingCount") or 0)
     if out.get("suggested_chaos") is None:
         out["suggested_chaos"] = out["fair_chaos"] = tidy(c, rate)
         out["confidence"], out["low_conf"] = "Low", "no close copy on trade: poe.ninja's price for any rolls"
@@ -812,7 +868,7 @@ VAL = re.compile(r"(%s)(?:\((%s)-(%s)\))?" % (NUM, NUM, NUM))
 def parse_mods(text):
     """Every mod line with its kind, tier, affix, values and their roll ranges (advanced copy). Plain copies: no ranges / tiers."""
     mods, kind, tier, affix, special, adv, head_frac = [], None, None, None, False, False, False
-    foul = False   # under a "{ Foulborn Unique Modifier ... }" header
+    foul = vest = False   # under a "{ Foulborn Unique Modifier ... }" / "{ Vestigial Implicit Modifier ... }" header
     group = 0   # one number per mod: a hybrid mod's two lines ("54% physical damage" + "123 accuracy") share it
     for raw in text.splitlines():
         # the game puts an invisible zero-width space in some skill names ("Grants Level 22 \u200bRallying Cry"): the trade stat
@@ -831,7 +887,7 @@ def parse_mods(text):
             t = re.search(r"\(Tier: (\d+)\)", l)
             tier = int(t.group(1)) if t else None
             affix = "prefix" if "Prefix" in l else "suffix" if "Suffix" in l else None
-            foul = l.startswith("{ Foulborn ")
+            foul, vest = l.startswith("{ Foulborn "), l.startswith("{ Vestigial ")
             head_frac = bool(re.match(r"\{ Fractured ", l))   # advanced copy: "{ Fractured Prefix Modifier ... }" (not a mod name)
             continue
         tag = re.search(r" \((implicit|crafted|fractured|enchant)\)$", l)
@@ -861,7 +917,7 @@ def parse_mods(text):
         if not adv:
             group += 1  # plain copy: no mod headers, so every line counts as its own mod
         mods.append({"key": VAL.sub("#", l).strip(), "kind": k, "vals": vals, "ranges": rngs, "tier": tier if k != "implicit" else None,
-                     "group": group, "line": text_line, "fractured": frac, "foulborn": foul,
+                     "group": group, "line": text_line, "fractured": frac, "foulborn": foul, "vestigial": vest,
                      "affix": affix, "special": special and k == "implicit", "value": sum(vals) / len(vals) if vals else None,
                      "quality": round(sum(q) / len(q), 2) if q else None})
     return mods
@@ -1151,6 +1207,71 @@ def foulborn_keys(it, mods, ignored):
     return req
 
 
+# lines whose NUMBER is the version of a unique, required even when poe.ninja can't be read
+VERSION_NUM = re.compile(r"^(has # abyssal sockets?|leftmost # magic utility flasks? constantly .*|adds # small passive skills? which grants? nothing)$")
+ONE = {"has # abyssal socket": "Has # Abyssal Sockets", "adds # small passive skill which grants nothing": "Adds # Small Passive Skills which grant nothing",
+       "leftmost # magic utility flask constantly applies its flask effect to you": "Leftmost # Magic Utility Flasks constantly apply their Flask Effects to you"}
+
+
+def version_rest(it, mods, league):
+    """A unique with several versions (Bubonic Trail, Voices, Ralakesh's Impatience...): the lines that say which one mine is, each
+    required in every search -> it["version_rest"]. They are fixed lines, and were skipped as "every copy has it": a 926c Bubonic
+    Trail with 2 abyssal sockets was compared with the 2c ones with 1 (2026-12-21)."""
+    it["version_rest"], it["version_loose"] = [], []
+    if it["rarity"] != "Unique":
+        return
+    entries = [l for typ in base.NINJA_UNIQUE_TYPES for l in base.ninja_lines(league, typ)
+               if l.get("name") == it["name"] and l.get("baseType") == it["base"] and not l.get("links")]
+    tells = [base.line_pattern(x) for lines in (base.version_lines(entries) if len(entries) > 1 else []) for x in lines]
+    for m in mods:
+        if m["kind"] != "explicit" or m.get("foulborn"):
+            continue
+        num = bool(VERSION_NUM.match(m["key"].lower()))
+        if not num and not any(p.match(base.plain_line(m["line"])) for p in tells):
+            continue
+        ids = []
+        for k in (m["key"], ONE.get(m["key"].lower()), next((a for a, b in ONE.items() if b.lower() == m["key"].lower()), None)):
+            ids += [i for i in (presence_ids(it, k, "explicit") if k else []) if i not in ids]
+        if not ids:
+            it["version_loose"].append(m["line"])
+            continue
+        v = {"value": {"min": m["vals"][0], "max": m["vals"][0]}} if num and m["vals"] else {}
+        it["version_rest"].append([dict({"id": i}, **v) for i in ids])
+
+
+def vestigial_keys(it, mods, ignored):
+    """A Vestigial unique is bought for its extra implicit: required in every search, like a Foulborn mod."""
+    req, it["vestigial_missing"] = [], []
+    if not it.get("vestigial"):
+        return req
+    mine = [m for m in mods if m.get("vestigial")]
+    for m in mine:
+        ids, mask, sign = stat_ids(it, m["key"], "implicit")
+        if not ids:
+            it["vestigial_missing"].append(m["line"])
+            ignored.append({"label": m["line"] + " (Vestigial implicit: no trade stat)", "weight": 0})
+            continue
+        vals = [x for x, real in zip(m["vals"], mask) if real] if mask and len(mask) == len(m["vals"]) else m["vals"]
+        req.append({"label": fill(m["key"], m["vals"]) + " (Vestigial)", "ids": ids,
+                    "value": sum(vals) / len(vals) if vals and sign > 0 else None, "quality": None,
+                    "range": next((r for r in m["ranges"] if r), None), "weight": 10, "kind": "mod", "special": False, "must": True})
+    if not mine:
+        it["vestigial_missing"].append("not readable from this copy")
+    return req
+
+
+# Synthesis implicits nobody pays extra for on a unique. Searched as key stats they left only a few copies with the same random line,
+# and those asking prices set the price (Circle of Regret, 2026-12-23: 50c from 6 rings with 8 life per hit; 219 with that implicit
+# and 3759 with its Herald of Thunder roll started at 1c). Lines `mod_weight` calls filler (life / mana per hit or kill...) count too.
+PLAIN_SYNTH = re.compile(
+    r"#% increased ((global )?(physical|fire|cold|lightning|chaos|elemental) )?damage( with ailments| with vaal skills| while leeching.*| if corrupted)?$"
+    r"|#% increased (armour|evasion rating|endurance charge duration|frenzy charge duration|power charge duration|energy shield recharge rate)$"
+    r"|regenerate # (life|mana) per second$|prevent \+?#% of reflected|[+-]?# (physical|fire|cold|lightning|chaos) damage taken"
+    r"|\+?# to (strength|dexterity|intelligence)$"
+    # 239 rings with "recover 1% of life on kill" start at 1c; one was priced 15c for it (2026-12-23)
+    r"|recover #% of (life|mana|energy shield) on kill$|#% of .*damage leeched as (life|mana)$")
+
+
 def key_stats(it, mods, role):
     """The item's key stats, most valuable first: [{label, ids, value, quality, range, weight, kind}], and what was set aside why."""
     tots, in_total, tot_tier = totals(it, mods)
@@ -1184,7 +1305,7 @@ def key_stats(it, mods, role):
             wt = max(wt, 3)
         (keys if wt >= 3 else ignored).append({"label": label, "ids": ids, "value": v, "quality": None, "range": None, "weight": wt, "kind": "total",
                                                "name": name})
-    required = cluster_enchants(it, mods, ignored) + foulborn_keys(it, mods, ignored)
+    required = cluster_enchants(it, mods, ignored) + foulborn_keys(it, mods, ignored) + vestigial_keys(it, mods, ignored)
     if it["class"] == "Amulets" and it["rarity"] == "Rare":
         # the anoint ("Allocates Whispers of Doom") can be worth several divines: only amulets with the SAME anoint compare. The
         # site has one "Allocates #" stat with a numbered choice per notable. Required in every search ("must"), compared there
@@ -1239,6 +1360,8 @@ def key_stats(it, mods, role):
     for m in mods:
         if it.get("foulborn") and m.get("foulborn"):
             continue   # required already (see foulborn_keys)
+        if it.get("vestigial") and m.get("vestigial"):
+            continue   # required already (see vestigial_keys)
         if part_of_skill(m):
             ignored.append({"label": fill(m["key"], m["vals"]) + " (part of the skill / support mod)", "weight": 0})
             continue
@@ -1320,6 +1443,12 @@ def key_stats(it, mods, role):
         elif it["rarity"] == "Unique":
             if m["special"]:
                 wt = max(wt, 8)  # a corruption / altar implicit: only some copies have it (Snakebite's Vulnerability on hit)
+            elif (not rng or rng[0] == rng[1]) and m["kind"] == "implicit" and it.get("synthesised"):
+                # a fixed synthesis implicit (a curse on hit, Onslaught, 4% life): only some copies have it, so it is NOT like the
+                # fixed lines below. A good one counts like a corruption implicit; it was skipped without a word (2026-12-23)
+                good = (mod_weight(it, m["key"], v) >= 3 and not PLAIN_SYNTH.match(m["key"].lower())
+                        and not (R_MINION.search(m["key"].lower()) and role != "minion"))
+                wt = max(wt, 8) if good else 1
             elif not rng or rng[0] == rng[1]:
                 continue  # a fixed line: every copy of this unique has it, nothing to compare
             else:
@@ -1330,10 +1459,12 @@ def key_stats(it, mods, role):
                     # (only implicits: a unique's OWN minion rolls are what Violent Dead / Soulwrest are bought for)
                     if m["kind"] == "implicit" and R_MINION.search(m["key"].lower()) and role != "minion":
                         wt = 1      # a minion implicit (synthesis) on gear that isn't for minions: nobody pays for it
+                    elif m["kind"] == "implicit" and it.get("synthesised") and (mod_weight(it, m["key"], v) < 3 or PLAIN_SYNTH.match(m["key"].lower())):
+                        wt = 1      # an ordinary synthesis implicit: shown, not searched (see PLAIN_SYNTH)
                     elif m["kind"] == "implicit" and not it.get("synthesised"):
                         wt = 3      # a base implicit (a dagger's crit): still searched, but dropped before the unique's own rolls
-                                    # (drop_first, see drop_least). A synthesis implicit keeps its weight: copies WITH it are what a
-                                    # synthesised unique is bought for (Circle of Regret A/B: without 8 life per hit 1c, with it 50c+)
+                                    # (drop_first, see drop_least). A GOOD synthesis implicit (speed, crit, life, a curse on hit...)
+                                    # keeps its weight: a synthesised unique can be bought for it
         if it["base"].endswith("Cluster Jewel"):
             # a cluster jewel is bought for its notables; the small passives' extra "+18 to Evasion" is filler (Dusk Stone: the two
             # small extras weighed more than Hulking Corpses itself)
@@ -1345,6 +1476,8 @@ def key_stats(it, mods, role):
         summed = m["kind"] == "explicit" and m["group"] not in skill_groups and skill_extra.get(m["key"]) and v is not None
         entry = {"label": (fill(m["key"], [round(v)]) + " (both lines)" if summed else fill(m["key"], m["vals"])) + (low_tier if wt < 3 else ""),
                  "ids": ids, "value": v, "quality": None if summed else m["quality"],
+                 # a rare's implicit that comes with its base (not corruption / altar / synthesis): see min_only
+                 "base_imp": it["rarity"] == "Rare" and m["kind"] == "implicit" and not m["special"] and not it.get("synthesised"),
                  "range": rng, "weight": wt, "kind": "mod", "special": m["special"], "tier": m.get("tier") if m["kind"] == "explicit" else None,
                  "drop_first": bool(it["rarity"] == "Unique" and m["kind"] == "implicit" and not m["special"]
                                     and not it.get("synthesised") and not os.environ.get("UNIQUE_DROP_OLD")),
@@ -1565,10 +1698,15 @@ def min_only(e):
         return {"min": int(math.floor(max(v - 5, v * MIN_SHARE) + 1e-9))}
     if e.get("kind") == "total" and e.get("name") == "movespeed" and v > 0:
         return {"min": int(math.floor(v + 1e-9))}
+    rng = e.get("range")
+    if e.get("base_imp") and v > 0 and rng and rng[0] > 0:
+        # any roll of the base's own implicit (Gale Flight, 2026-12-23: 25% crit was searched from 23, so a better quiver at 5c with
+        # 20% was never seen and it said 40c). Never stricter than the usual limit; the comparison still counts a lower roll
+        low = min(rng[0], min_only(dict(e, base_imp=False))["min"])
+        return {"min": int(low) if low == int(low) else low}
     dec = abs(v - round(v)) > 1e-6
     if not dec and abs(v) < 5:
         return {"min": int(v)}
-    rng = e.get("range")
     x = v - (1 - MIN_SHARE) * abs(rng[1] - rng[0]) if rng and rng[0] != rng[1] else v * MIN_SHARE
     if e.get("kind") in ("mod", "total") and v > 0:
         # your rule, 2026-12-18: a rare's stat at most 5 points below mine (89 life searched from 75 let much weaker items in).
@@ -1614,6 +1752,7 @@ def build(it, keys, mode, widen=1.0, need=None, near=False, also=None):
         q["name"], q["type"] = it["name"], it["base"]
         # a Foulborn copy has different mods from the normal one: compare each only with its own kind
         q["filters"]["misc_filters"]["filters"]["mutated"] = {"option": "true" if it.get("foulborn") else "false"}
+        q["filters"]["misc_filters"]["filters"]["vestigial"] = {"option": "true" if it.get("vestigial") else "false"}
         if it.get("synthesised"):
             # a synthesised copy carries its synthesis implicits: compare only with other synthesised copies
             q["filters"]["misc_filters"]["filters"]["synthesised_item"] = {"option": "true"}
@@ -1679,6 +1818,7 @@ def build(it, keys, mode, widen=1.0, need=None, near=False, also=None):
         held = (1 if top_key is not None else 0) + (1 if also is not None and also is not top_key and any(also is e for e in keys) else 0)
         q["stats"] = [{"type": "count", "value": {"min": max(1, need - held)}, "filters": [f for g in q["stats"] for f in g["filters"]]}]
     must += [[{"id": i} for i in ids] for ids in it.get("foulborn_rest") or []]   # the same Foulborn version (see foulborn_keys)
+    must += it.get("version_rest") or []   # the same version of a unique that has several
     for f in must:
         q["stats"].append({"type": "and", "filters": f} if len(f) == 1 else {"type": "count", "value": {"min": 1}, "filters": f})
     if wf:
@@ -2230,6 +2370,9 @@ def _check(text, league, rate, me="", craft=None, six=False, limit=None):
     if six:
         it["links"] = it["sockets"] = 6
     it["foulborn_mods"] = {base.mod_text(m["line"]) for m in mods if m.get("foulborn")}   # for poe.ninja's price of this version
+    # (every line of the text: a plain copy's lines without a number are not in `mods`)
+    it["mod_lines"] = [l.strip() for l in text.replace("\u200b", "").splitlines() if l.strip() and not l.startswith(("{", "(", "--"))]
+    version_rest(it, mods, league)
     keys, ignored, dead = key_stats(it, mods, role)
     crafted_key, it0, mods0 = None, it, mods
     if craft:
@@ -2368,7 +2511,11 @@ def _check(text, league, rate, me="", craft=None, six=False, limit=None):
     foul_note = ("Foulborn mod not searched (%s): this price is for ANY Foulborn version, check it by hand" % "; ".join(it["foulborn_missing"])
                  if it.get("foulborn_missing") else
                  "another Foulborn version may be among these: the trade site can't search \"%s\"" % "; ".join(it["foulborn_loose"])
-                 if it.get("foulborn_loose") else "")
+                 if it.get("foulborn_loose") else
+                 "Vestigial implicit not searched (%s): this price is for ANY Vestigial copy, check it by hand" % "; ".join(it["vestigial_missing"])
+                 if it.get("vestigial_missing") else
+                 "another version of this unique may be among these: the trade site can't search \"%s\"" % "; ".join(it["version_loose"])
+                 if it.get("version_loose") and not it.get("version_rest") else "")
     if foul_note:
         notes.append(foul_note)
     # ---- every listing fetched (all the steps + the ceiling) compared with mine on every stat: see "how close is a listing"
@@ -2793,6 +2940,10 @@ def _check(text, league, rate, me="", craft=None, six=False, limit=None):
             # only items in the same state are compared (a synthesised item with plain ones would be priced by different items)
             out["notes"] = "no %s %s like yours is listed for instant buyout: price it by hand, or list it high and lower it slowly" % (
                 " ".join(state), it["class"].lower())
+        elif it.get("vestigial"):
+            out["notes"] = foul_note or "no Vestigial copy with the same implicit is listed for instant buyout"
+        elif it.get("version_rest") and not it.get("foulborn"):
+            out["notes"] = "no copy of the same version is listed for instant buyout"
         elif it.get("foulborn"):
             out["notes"] = foul_note or "no copy of the same Foulborn version is listed for instant buyout"
         return base.add_ninja(out, it, league, rate)
