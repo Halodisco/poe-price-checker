@@ -19,7 +19,7 @@ Each part below is the code of one former file. THIS file is the one to edit: th
 """
 import os, subprocess, sys, types
 
-VERSION = "1.0.51"
+VERSION = "1.0.52"
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 _PARTS = {}
@@ -63,11 +63,34 @@ def call(method, path, body=None):
         return _call(method, path, body)
 
 
+def call_all(paths):
+    """Several GETs that are all needed anyway (both pages of listings), sent together (0.4 s apart) instead of each waiting for the
+    one before: on a slow evening the site takes 3-7 s per answer (2026-12-23). Same number of requests, same limits. -> answers in order"""
+    out, errs = [None] * len(paths), [None] * len(paths)
+    def one(i):
+        try:
+            out[i] = _call("GET", paths[i])
+        except Exception as e:
+            errs[i] = e
+    with _call_lock:
+        ts = [threading.Thread(target=one, args=(i,), daemon=True) for i in range(1, len(paths))]
+        for t in ts:
+            t.start()
+        one(0)
+        for t in ts:
+            t.join()
+    bad = next((e for e in errs if e), None)
+    if bad:
+        raise bad
+    return out
+
+
 # ---- GGG rate limits. Every response says the rules for that kind of request ("8:10:60,15:60:120,60:300:1800" = at most 8 per 10 s,
 # 15 per 60 s, 60 per 300 s; breaking one locks you out for the last number of seconds) and how many requests were already made in
 # each window (that count includes the OTHER overlay too: limits are per connection). Requests are spaced so no rule is ever reached.
 _rl = {}           # request kind -> {"rules": [(max hits, period s)], "times": [request times], "blocked_until": t}
 MAX_RL_WAIT = 45   # longer than this: stop and tell the user instead of freezing the overlay
+_rl_gate = threading.RLock()   # the record and the spacing: one request at a time checks the limits and is written down (see call_all)
 
 
 def _rl_kind(path):
@@ -155,9 +178,15 @@ def _rl_wait(kind):
 
 def _rl_update(kind, headers, sent):
     """Read the limit rules and the current counts from a response."""
+    with _rl_gate:
+        _rl_read(kind, headers, sent)
+
+
+def _rl_read(kind, headers, sent):
     try:
         st = _rl.setdefault(kind, {"rules": [], "times": []})
-        st["times"].append(sent)
+        if sent not in st["times"]:   # normally there since it was sent (see _call)
+            st["times"].append(sent)
         rules, now = [], time.time()
         known = list(st["times"])   # every program's own requests (shared file) ...
         extra = []                  # ... plus what the site counts beyond those (the browser, anything else): worked out anew each time
@@ -196,9 +225,6 @@ def _call(method, path, body=None):
     # 21 s although a search answers in about 0.5 s. The site allows searches 5 per 10 s, 15 per 60 s, 30 per 300 s and fetches
     # 12 per 4 s, 16 per 12 s, 50 per 300 s (read live 2026-11-12): a single check may go faster, the limits below still hold.
     gap = 2.5 if method == "POST" else 0.4   # 2.5 s: never more than 4 searches in 10 s from spacing alone (the limit is 5)
-    wait = gap - (time.time() - _last[0])
-    if wait > 0:
-        time.sleep(wait)
     headers = {"User-Agent": UA, "Accept": "application/json"}
     if os.environ.get("POESESSID"):
         headers["Cookie"] = "POESESSID=" + os.environ["POESESSID"]
@@ -209,12 +235,19 @@ def _call(method, path, body=None):
     kind = _rl_kind(path)
     net_retry = False
     for _ in range(4):
-        w = _rl_wait(kind)
-        if w > MAX_RL_WAIT:
-            raise RuntimeError("Trade site limit almost reached - wait about %d seconds, then try again" % math.ceil(w))
-        if w > 0:
-            time.sleep(w)
-        _last[0] = sent = time.time()
+        with _rl_gate:
+            wait, gap = gap - (time.time() - _last[0]), 0.4   # (a retry has waited already)
+            if wait > 0:
+                time.sleep(wait)
+            w = _rl_wait(kind)
+            if w > MAX_RL_WAIT:
+                raise RuntimeError("Trade site limit almost reached - wait about %d seconds, then try again" % math.ceil(w))
+            if w > 0:
+                time.sleep(w)
+            _last[0] = sent = time.time()
+            # written down when it is SENT, not when it is answered: another request must count it while it is still under way
+            _rl.setdefault(kind, {"rules": [], "times": []})["times"].append(sent)
+            _rl_save()
         req = urllib.request.Request(BASE + path, data=data, headers=headers, method=method)
         try:
             with urllib.request.urlopen(req, timeout=20) as r:
@@ -239,11 +272,7 @@ def _call(method, path, body=None):
             # out", each fine when pasted again): try once more before giving up
             # The request may have reached the site before the connection dropped: count it in the shared record, as the site
             # does (eleventh review, 2026-12-11: retries were counted once by us and twice by the site - how lockouts start).
-            try:
-                _rl.setdefault(kind, {"rules": [], "times": []}).setdefault("times", []).append(sent)
-                _rl_save()
-            except Exception:
-                pass
+            # (it is in the record already, since it was sent)
             # a search that timed out AFTER it was sent may have been run by the site: don't send it again (only a failed
             # connection - nothing sent - is retried for searches)
             if method == "POST" and not isinstance(e, urllib.error.URLError):
@@ -491,9 +520,30 @@ NINJA_MIN_COUNT = 5   # fewer data points than this are 'low confidence' on poe.
 _ninja = {}           # (league, type) -> (time read, lines); read again after 30 minutes
 
 
-def ninja_lines(league, typ):
+_ninja_locks = {}
+
+
+def ninja_warm(league, types=NINJA_UNIQUE_TYPES, max_age=1800):
+    """Read these poe.ninja lists together (each took ~0.5 s, one after another, before the first unique's price)."""
+    old = [t for t in types if time.time() - (_ninja.get((league, t)) or (0,))[0] >= max_age]
+    ts = [threading.Thread(target=ninja_lines, args=(league, t, max_age), daemon=True) for t in old]
+    for t in ts:
+        t.start()
+    for t in ts:
+        t.join()
+
+
+def ninja_lines(league, typ, max_age=1800):
     hit = _ninja.get((league, typ))
-    if hit and time.time() - hit[0] < 1800:
+    if hit and time.time() - hit[0] < max_age:
+        return hit[1]
+    with _ninja_locks.setdefault((league, typ), threading.Lock()):   # already being read by another thread: wait for that one
+        return _ninja_read(league, typ, max_age)
+
+
+def _ninja_read(league, typ, max_age):
+    hit = _ninja.get((league, typ))
+    if hit and time.time() - hit[0] < max_age:
         return hit[1]
     try:
         # compressed: the base-type list is 8 MB plain (the connection dropped it halfway, 2026-12-10) and under 1 MB gzipped
@@ -1220,6 +1270,7 @@ def version_rest(it, mods, league):
     it["version_rest"], it["version_loose"] = [], []
     if it["rarity"] != "Unique":
         return
+    base.ninja_warm(league)
     entries = [l for typ in base.NINJA_UNIQUE_TYPES for l in base.ninja_lines(league, typ)
                if l.get("name") == it["name"] and l.get("baseType") == it["base"] and not l.get("links")]
     tells = [base.line_pattern(x) for lines in (base.version_lines(entries) if len(entries) > 1 else []) for x in lines]
@@ -2124,10 +2175,12 @@ def _run(q, league, me, rate, fetch=10, enough=None):
     res = base.call("POST", "/api/trade/search/" + urllib.parse.quote(league), {"query": q, "sort": {"price": "asc"}})
     out, now = [], datetime.now(timezone.utc)
     ids = res.get("result", [])[:fetch]
-    for i in range(0, len(ids), 10):
+    paths = ["/api/trade/fetch/%s?query=%s" % (",".join(ids[i:i + 10]), res["id"]) for i in range(0, len(ids), 10)]
+    pages = base.call_all(paths) if len(paths) > 1 and not enough else None   # every page is needed: ask for them together
+    for i, path in enumerate(paths):
         if enough and len(out) >= enough:
             break  # the first 10 were all usable: the next 10 (dearer ones) are not needed - fetches are limited to 50 per 300 s
-        for r in base.call("GET", "/api/trade/fetch/%s?query=%s" % (",".join(ids[i:i + 10]), res["id"]))["result"]:
+        for r in (pages[i] if pages else base.call("GET", path))["result"]:
             lst = r.get("listing") or {}
             if not lst.get("price") or lst.get("account", {}).get("name", "").lower() in me:
                 continue
@@ -3460,6 +3513,11 @@ def searches_recently(seconds):
         return 99   # unknown: count it as busy
 
 
+def warm_prices(league):
+    """Read poe.ninja's unique prices again before they are 30 minutes old (the overlay does it in the background)."""
+    base.ninja_warm(league, max_age=1200)
+
+
 def track_due():
     """How many watched searches are waiting to be re-run (see track)."""
     try:
@@ -4018,6 +4076,8 @@ class App:
                 threading.Thread(target=self.rate_loop, daemon=True).start()
             if self.cfg.get("track_sales") and hasattr(self.checker, "track"):
                 threading.Thread(target=self.sales_loop, daemon=True).start()
+            if self.KEEP_PRICES and hasattr(self.checker, "warm_prices"):
+                threading.Thread(target=self.prices_loop, daemon=True).start()
             print("Ready. Hover over an item in game and press Ctrl+%s.  (Ctrl+C here to quit)" % self.cfg["hotkey"].upper())
         self.root.after(50, self.pump)
         try:
@@ -4052,6 +4112,18 @@ class App:
                 continue
             self.update_rate()
             time.sleep(max(5, float(self.cfg.get("rate_refresh_minutes", 30))) * 60)
+
+    KEEP_PRICES = True   # (not the craft overlay: it reads them when it needs them)
+
+    def prices_loop(self):
+        """Keep poe.ninja's unique prices ready, so no price check has to wait for them."""
+        while True:
+            try:
+                if self.league:
+                    self.checker.warm_prices(self.league)
+            except Exception:
+                pass
+            time.sleep(1500 if self.league else 5)
 
     SALES_GAP = 150    # one tracking search every 2.5 min at most: 2 per 5 min, leaving 6 of the ~8 for your own checks
     SALES_QUIET = 120  # ...and only when no search (yours, the craft overlay's) ran in the last 2 minutes
@@ -4414,6 +4486,7 @@ import poe_overlay as ov
 
 class CraftApp(ov.App):
     """Same window and hotkey handling as the price overlay, but it only shows craft advice (no price, no listings)."""
+    KEEP_PRICES = False
 
     def box(self, out, lines, note):
         c = {"title": out.get("name", "") or "Craft advisor", "base": out.get("base", ""), "main": "", "main_color": ov.FG, "label": "",
