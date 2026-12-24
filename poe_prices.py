@@ -19,7 +19,7 @@ Each part below is the code of one former file. THIS file is the one to edit: th
 """
 import os, subprocess, sys, types
 
-VERSION = "1.0.52"
+VERSION = "1.0.53"
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 _PARTS = {}
@@ -1530,6 +1530,8 @@ def key_stats(it, mods, role):
                  # a rare's implicit that comes with its base (not corruption / altar / synthesis): see min_only
                  "base_imp": it["rarity"] == "Rare" and m["kind"] == "implicit" and not m["special"] and not it.get("synthesised"),
                  "range": rng, "weight": wt, "kind": "mod", "special": m["special"], "tier": m.get("tier") if m["kind"] == "explicit" else None,
+                 # an implicit only some copies of this unique have (corruption, altar, synthesis): see implicit_check
+                 "extra_imp": it["rarity"] == "Unique" and m["kind"] == "implicit" and bool(m["special"] or it.get("synthesised")),
                  "drop_first": bool(it["rarity"] == "Unique" and m["kind"] == "implicit" and not m["special"]
                                     and not it.get("synthesised") and not os.environ.get("UNIQUE_DROP_OLD")),
                  # a top-tier (1-2) roll of a stat that matters: a listing WITHOUT it can't be a close match, even when it was left
@@ -3105,7 +3107,62 @@ def _check(text, league, rate, me="", craft=None, six=False, limit=None):
         notes.append("priced as a%s %s item" % ("n" if role == "attack" else "", role))
     out["low_conf"] = low
     out["notes"] = "; ".join(notes)
-    return ninja_check(base.add_ninja(out, it, league, rate), rate)
+    out = base.add_ninja(out, it, league, rate)
+    if unique and limit is None:
+        out = implicit_check(out, it, used_keys, lambda q: run(q, league, mine, rate, fetch=10), rate)
+    return ninja_check(out, rate)
+
+
+def far_from_ninja(out):
+    """(poe.ninja's price, mine) when mine is far above it, else None."""
+    n, p = out.get("ninja_chaos"), out.get("suggested_chaos")
+    return (n, p) if n and p and p > NINJA_GAP * n and p - n >= GAP_CHAOS else None
+
+
+def implicit_check(out, it, keys, search, rate):
+    """A unique priced far above poe.ninja from copies with the same corruption / synthesis implicit AND rolls as good: few copies have
+    both, and those are mostly hopeful asking prices. So price the two apart: the same rolls with any implicit, and the same implicit
+    with any rolls. Both cheap = together they are worth about the two added up (Ahuana's Bite, 2026-12-24: 60c, while the same rolls
+    sell from 1c and the same implicit from 1c). An implicit or rolls that ARE worth it keep the price: that search is dear too."""
+    imp = [k for k in keys if k.get("extra_imp") and not k.get("must")]
+    rolls = [k for k in keys if not any(k is x for x in imp)]
+    if not imp or not any(not k.get("must") for k in rolls) or not far_from_ninja(out):
+        return out
+    groups = []
+    for ks, label in ((rolls, "your rolls, any implicit"), (imp + [k for k in rolls if k.get("must")], "your implicit, any rolls")):
+        try:
+            total, ls, sid = search(build(it, ks, "like"))
+        except Exception:
+            return out   # the limit is close, or the site failed: the price as it was, with the usual warning
+        if len(ls) < 3:
+            return out   # hardly any copy has it: nothing says it is cheap
+        groups.append((statistics.median(sorted(l["chaos"] for l in ls)[:3]), ls, sid, "%s: %d" % (label, total)))
+        if groups[-1][0] * 1.5 >= out["suggested_chaos"]:
+            return out   # this alone is worth about the price
+    both = sum(g[0] for g in groups)
+    if both * 1.5 >= out["suggested_chaos"]:
+        return out
+    was, new = out["suggested_chaos"], base.tidy(both, rate)
+    for l in out["listings"]:
+        for k in ("used", "match", "cap", "more_mods", "why"):
+            l.pop(k, None)
+    seen, extra = {l["id"] for l in out["listings"]}, []
+    for (mid, ls, sid, label), note in zip(groups, ("your rolls, another implicit", "your implicit, other rolls")):
+        for l in ls[:3]:
+            if l["id"] not in seen:
+                seen.add(l["id"])
+                extra.append(dict({k: v for k, v in l.items() if k != "item"}, used=True, note=note))
+    out["listings"] = sorted(extra + out["listings"], key=lambda l: l["chaos"])
+    out["suggested_chaos"] = out["fair_chaos"] = new
+    out.pop("range_chaos", None)
+    out["confidence"], out["low_conf"] = "Medium", ""
+    out["source"] = "your rolls and your implicit priced apart, then added"
+    out["link"] = out["link"].rsplit("/", 1)[0] + "/" + groups[0][2]
+    out["level"] += "; " + "; ".join(g[3] for g in groups)
+    out["searches"] = out["searches"] + [(g[3], 0) for g in groups]
+    out["notes"] = "; ".join(x for x in ("copies with both ask %s, but the same rolls start at %s and the same implicit at %s" % (
+        fmt(was, rate), fmt(groups[0][0], rate), fmt(groups[1][0], rate)), out.get("notes")) if x)
+    return out
 
 
 def ninja_check(out, rate):
