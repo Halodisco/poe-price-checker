@@ -20,7 +20,7 @@ Each part below is the code of one former file. THIS file is the one to edit: th
 """
 import os, subprocess, sys, types
 
-VERSION = "1.0.56"
+VERSION = "1.0.57"
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 _PARTS = {}
@@ -2036,7 +2036,6 @@ def stat_vector(it, mods, role):
         old = vec.get(k)
         is_key = any(e is x for x in keys) and not e.get("minor")
         vec[k] = {"v": (old["v"] or 0) + (v or 0) if old else v, "w": max(old["w"], e["weight"]) if old else e["weight"],
-                  "label": old["label"] if old and old["w"] >= e["weight"] else e["label"],
                   "top": bool(e.get("top")) or bool(old and old.get("top")), "key": is_key or bool(old and old.get("key"))}
     return vec
 
@@ -2048,7 +2047,7 @@ def listing_vector(it, li, role, mine):
     vec = stat_vector(listing_it(it, li), listing_mods(li), role)
     for k in mine:
         if k[0] == "weapon" and k not in vec and li["ext"].get(k[1]):
-            vec[k] = {"v": li["ext"][k[1]], "w": mine[k]["w"], "top": False, "key": True, "label": mine[k]["label"]}
+            vec[k] = {"v": li["ext"][k[1]], "w": mine[k]["w"], "top": False, "key": True}
     return vec
 
 
@@ -2072,16 +2071,6 @@ def lacks_top(mine, theirs):
     "lacks" = doesn't have it, or under VETO_LOW of mine. Adding it up dilutes one missing big stat across the rest (Cataclysm Road:
     boots with no life regen at all came out only 10% worse) - eighth review, 2026-12-11."""
     return missing_top(mine, theirs) is not None
-
-
-def lacks_text(l, mine, theirs):
-    """What a weaker listing lacks, by name: "missing Minions have 15% increased Movement Speed", or "much less ..." when it has some
-    (your question, 2026-12-25: "missing one of your important stats" didn't say which)."""
-    k = l["lacks"]
-    if k not in mine:
-        return "missing some of your stats"
-    label = re.sub(r"\s*\([^()]*\)$", "", " ".join(mine[k]["label"].split()))   # without "(at 20% quality)", "(tier 5)"
-    return ("much less " if (theirs.get(k) or {}).get("v") else "missing ") + (label if len(label) <= 36 else label[:35].rstrip() + "\u2026")
 
 
 WATCH_CLOSE = 15   # `track` watches up to this many listings, only ones CLOSE to mine (your call, 2026-12-17)
@@ -2216,6 +2205,16 @@ def judge(pool, cheapest=False):
         if est(b) <= price:
             price, roof, used = est(b), b, [b]
     return {"price": price, "used": used, "near": near, "roof": roof}
+
+
+def step_over(c, rate):
+    """The next price step above c, in the steps base.tidy uses: 1c up to 10c, 5c up to a divine, then quarter and half divines."""
+    if c < 10:
+        return math.floor(c + 1e-9) + 1
+    if c < rate:
+        return min(rate, (math.floor(c / 5 + 1e-9) + 1) * 5)
+    n = 4 if c / rate < 5 - 1e-9 else 2
+    return (math.floor(c / rate * n + 1e-9) + 1) / n * rate
 
 
 SEARCH_TTL = 300   # an identical search within 5 minutes is answered from memory (as Awakened PoE Trade does): checking the
@@ -2699,8 +2698,6 @@ def _check(text, league, rate, me="", craft=None, six=False, limit=None, main_on
             l["missing"] = bool(gone)
             if l["missing"] and not l["lacks_top"]:
                 l["lacks"], l["lacks_top"] = gone[0], True
-            if l["lacks_top"]:
-                l["lacks_text"] = lacks_text(l, mine_vec, their_vec)
             return True
         except Exception:
             return False
@@ -2776,7 +2773,6 @@ def _check(text, league, rate, me="", craft=None, six=False, limit=None, main_on
                     if li and l["id"] not in pool and compare(l, li):
                         if not l["lacks_top"]:
                             l["lacks"], l["lacks_top"] = ("only", "top"), True   # mine has more of my key stats: still weaker
-                            l["lacks_text"] = lacks_text(l, mine_vec, {})
                         pool[l["id"]] = l
                 found.append((tt, tl, ts, 1.0, top_keys, tq))
                 judged = judge(list(pool.values()), cheapest=True)
@@ -2937,10 +2933,15 @@ def _check(text, league, rate, me="", craft=None, six=False, limit=None, main_on
         # "important" only when the item has something that matters (Eagle Wound, 2026-12: a jewel with nothing but filler on it)
         my_stats = "important stats" if sum(x["w"] for x in mine_vec.values()) >= WEAK_ITEM else "stats"
         if judged.get("floor"):
+            floor, hi = price, judged["hi"]
+            if use[0]["ratio"] < 1:
+                # mine is better than the one that sets the price: a step above it (your rule, 2026-12-25: Foe Spell was 1c, the
+                # same as a worse staff), but still under a better one that is listed
+                price = typical = max(floor, min(step_over(floor, rate), step_under(hi["chaos"]) if hi else math.inf))
             source = "at least %s: nothing listed has all your %s - items missing one of them go for %s" % (
-                fmt(price, rate), my_stats, fmt(price, rate))
-            for l in use:
-                l.update(used=True, note="worse: " + l["lacks_text"])
+                fmt(price, rate), my_stats, fmt(floor, rate))
+            for l in use:   # (which stat it lacks isn't said: your call, 2026-12-25)
+                l.update(used=True, note="worse than yours" if l["ratio"] < 1 else "without one of your stats")
             if judged["hi"]:
                 judged["hi"].update(cap=True, more_mods=True, note="better than yours: the most yours is worth")
                 use = use + [judged["hi"]]
@@ -3088,7 +3089,7 @@ def _check(text, league, rate, me="", craft=None, six=False, limit=None, main_on
             if hi and base.tidy(hi["chaos"], rate) > out["suggested_chaos"]:
                 out["range_chaos"] = [out["suggested_chaos"], base.tidy(hi["chaos"], rate)]
             reasons = ["only items missing one of your %s are listed (from %s), so yours is worth at least that%s" % (
-                my_stats, fmt(out["suggested_chaos"], rate),
+                my_stats, fmt(floor, rate),
                 "; a better one is listed for %s, so at most that" % fmt(hi["chaos"], rate) if hi else "; nothing as good or better is listed")]
     elif id(like_q) in partial and not by_close and not good:   # (an as-good listing was compared on every stat)
         out["summary"] = "any %d of: %s" % (partial[id(like_q)], ", ".join(e["label"] for e in mod_keys))
@@ -4001,8 +4002,8 @@ def build_content(out, rate):
                      else "better: %s" % (l.get("why") or "more mods") if l.get("more_mods")
                      else "close match" if l.get("close")
                      # (your call, 2026-12-18) a listing worse than mine says so, the same way a better one does ("better: ...")
-                     else "worse: " + (l.get("lacks_text") or "missing one of your stats") if l.get("lacks_top")
                      else "worse: about %d%% weaker than yours" % l["weaker"] if l.get("weaker")
+                     else ("worse than yours" if 1 - l["worse"] + l["better"] < 1 else "without one of your stats") if l.get("lacks_top")
                      else "worse: about %d%% weaker than yours" % round(l["worse"] * 100) if (l.get("worse") or 0) > 0.05
                      else "")   # (every search is instant buyout: no "in person" listings any more)
     # (price, age, tag, price colour): green = the 3 the price comes from; the tag says why a listing is different from mine
