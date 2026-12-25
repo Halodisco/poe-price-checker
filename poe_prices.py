@@ -20,7 +20,7 @@ Each part below is the code of one former file. THIS file is the one to edit: th
 """
 import os, subprocess, sys, types
 
-VERSION = "1.0.69"
+VERSION = "1.0.70"
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 _PARTS = {}
@@ -850,9 +850,22 @@ def detect_league(accounts):
     return main, "current main trade league"
 
 
+RATE_OFFERS = 8   # fewer divine sellers than this on the trade site say nothing about the rate
+
+
 def get_chaos_per_divine(league):
-    """Today's chaos per divine: median of the best offers on the trade site's currency exchange (people selling divines for chaos).
-    Falls back to poe.ninja. Returns None if neither works."""
+    """Today's chaos per divine: poe.ninja's figure from the game's own Currency Exchange, where nearly everyone trades them now. The
+    trade site's bulk offers only when poe.ninja can't be read, and only from RATE_OFFERS sellers up: three of them asking 240 / 270 /
+    280 set it to 270 while it was about 215 (your report, 2026-12-25). Returns None if neither works."""
+    try:
+        req = urllib.request.Request("https://poe.ninja/poe1/api/economy/exchange/current/overview?league=%s&type=Currency" % urllib.parse.quote(league),
+                                     headers={"User-Agent": UA})
+        with urllib.request.urlopen(req, timeout=15) as r:
+            for line in json.load(r).get("lines", []):
+                if line.get("id") == "divine" and line.get("primaryValue"):
+                    return round(float(line["primaryValue"]), 1)
+    except Exception:
+        pass
     try:
         res = call("POST", "/api/trade/exchange/" + urllib.parse.quote(league),
                    {"query": {"status": {"option": "online"}, "have": ["chaos"], "want": ["divine"]}, "sort": {"have": "asc"}})
@@ -862,18 +875,9 @@ def get_chaos_per_divine(league):
                 ex, itm = o.get("exchange", {}), o.get("item", {})
                 if ex.get("currency") == "chaos" and itm.get("currency") == "divine" and itm.get("amount"):
                     rates.append(ex["amount"] / itm["amount"])
-        rates = rates[:12]
-        if len(rates) >= 3:
+        rates = sorted(rates)[:12]
+        if len(rates) >= RATE_OFFERS:
             return round(statistics.median(rates), 1)
-    except Exception:
-        pass
-    try:
-        req = urllib.request.Request("https://poe.ninja/poe1/api/economy/exchange/current/overview?league=%s&type=Currency" % urllib.parse.quote(league),
-                                     headers={"User-Agent": UA})
-        with urllib.request.urlopen(req, timeout=15) as r:
-            for line in json.load(r).get("lines", []):
-                if line.get("id") == "divine" and line.get("primaryValue"):
-                    return round(float(line["primaryValue"]), 1)
     except Exception:
         pass
     return None
@@ -2313,6 +2317,8 @@ FEW_GOOD = 5           # fewer than this with all my stats, all clearly better: 
 SAME_LACK = 0.05      # two "missing one stat" groups this close in how much they lack: about equally important stats
 BETTER_MIN = 0.05  # at least this much better overall ("a bit better" in the box): mine is priced a step under it
 GOOD = 0.05        # as good as mine: at most this share worse overall (better by any amount) - the cheapest such sets the price
+FLOOR_ROWS = 5      # an "at least" price: this many different prices in the box
+ROOF_ROW = 10       # a far better item at more than this many times my price gets no row under an "at least" price
 FAR_BETTER = 0.5   # ...unless even the cheapest as-good one is this share better than mine: then it's only a roof
 UNDER_MAX = 1.5    # priced under a clearly better listing: its price / how much better it is, at most a third off (/ 1.5)
 CAP_WORSE = 0.11    # with as-good listings there, only listings at most this much weaker on my stats may cap below them
@@ -3428,7 +3434,10 @@ def _check(text, league, rate, me="", craft=None, six=False, limit=None, main_on
             if judged.get("cheap"):
                 use = use + [judged["cheap"]]
                 judged["cheap"]["note"] = "worse than yours" if judged["cheap"]["ratio"] < 1 else "without one of your stats"
-            if judged["hi"]:
+            top = judged["hi"]
+            if top and not (top["better"] > FAR_BETTER and top["chaos"] > ROOF_ROW * price):
+                # (one far better than mine at many times the price says nothing about mine: "2 div: the most yours is worth" under
+                # "at least 2c" - Glyph Branch, your report 2026-12-25)
                 judged["hi"].update(cap=True, more_mods=True, note="%s yours: the most yours is worth" % ("about like" if judged["hi"]["ratio"] < 1 + BETTER_MIN else "a bit better than" if judged["hi"]["ratio"] < 1 + CLOSE else "better than"))
                 use = use + [judged["hi"]]
         elif judged["roof"]:
@@ -3442,6 +3451,22 @@ def _check(text, league, rate, me="", craft=None, six=False, limit=None, main_on
             for l in use:
                 l["used"] = True
         like = sorted({l["id"]: l for l in judged["near"] + use}.values(), key=lambda l: l["chaos"])
+        if judged.get("floor"):
+            # the box: one row per price, and the next prices up as well - it went from 4c straight to 2 div while four at 5c and one
+            # at 10c had been read (Glyph Branch, your report 2026-12-25)
+            one, step = [], set()
+            for l in like:
+                if l.get("cap") or l["chaos"] not in step:
+                    one.append(l)
+                    step.add(l["chaos"])
+            for l in sorted((l for l in pool.values() if l.get("lacks_top")), key=lambda l: (l["chaos"], -l["ratio"])):
+                if len(step) >= FLOOR_ROWS:
+                    break
+                if l["chaos"] not in step:
+                    l["note"] = "worse than yours" if l["ratio"] < 1 else "without one of your stats"
+                    one.append(l)
+                    step.add(l["chaos"])
+            like = sorted(one, key=lambda l: l["chaos"])
         for l in like:
             if not l.get("cap") and l["ratio"] >= 1.1:
                 l.update(more_mods=True, why="about %d%% better than yours" % round((l["ratio"] - 1) * 100))
@@ -4563,6 +4588,8 @@ def build_content(out, rate, text=""):
         c["label"] = ""
     if summary.startswith("nothing listed has all your"):   # said once: the price is a range or "at least", the rows show the weaker ones
         c["label"], summary = summary, ""
+    if summary.startswith("only weaker or clearly better ones") and "only weaker" in c["label"]:   # the line under the price says it
+        summary = ""
     # not said, the rows and the "yours" line show it (your call, 2026-12-25: this area was too busy): the better item that mine is
     # priced under, and "20 listed as good as yours ...", a second count next to "6 similar listed". The log keeps the count
     if re.match(r"(capped |set )?under a (clearly better item|better item|jewel with higher rolls)", c["label"]):
