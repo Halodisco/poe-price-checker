@@ -12,7 +12,7 @@ Engine commands (testing / sales tracking):
     py -I poe_prices.py engine eval         how close the engine's prices were to what sold
     py -I poe_prices.py engine price item.txt
 Settings: poe_overlay_config.json (Ctrl+D) and poe_craft_config.json (Ctrl+F), next to this file.
-Logs: engine_price_log.jsonl, engine_watch.json, engine_sales.jsonl, engine_rate.json (last divine rate read),
+Logs: engine_price_log.jsonl (only when KEEP_LOG is on), engine_watch.json, engine_sales.jsonl, engine_rate.json (last divine rate read),
 engine_league.json (last league found), next to this file.
 
 Each part below is the code of one former file. THIS file is the one to edit: the old checker's own pricing and the old-vs-engine
@@ -20,7 +20,7 @@ Each part below is the code of one former file. THIS file is the one to edit: th
 """
 import os, subprocess, sys, types
 
-VERSION = "1.0.59"
+VERSION = "1.0.60"
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 _PARTS = {}
@@ -971,6 +971,7 @@ def saved_rate(league=None):
         return None
 
 LOG_PATH = os.path.join(HERE, "engine_price_log.jsonl")      # own log: the scheduled review of the old checker doesn't see it
+KEEP_LOG = False   # the price log is for testing prices: build_share.py switches it off in the public file
 WATCH_PATH = os.path.join(HERE, "engine_watch.json")
 SALES_PATH = os.path.join(HERE, "engine_sales.jsonl")
 MIN_LIKE = 5           # widen the "like yours" search until at least this many are listed
@@ -3675,7 +3676,9 @@ def _compact(fetched):
 
 
 def _log(ev):
-    """One line of JSON per check (rotated at 30 MB). Never breaks a check."""
+    """One line of JSON per check (rotated at 30 MB). Never breaks a check. Nothing is written when KEEP_LOG is off (the public file)."""
+    if not KEEP_LOG:
+        return
     try:
         if os.path.exists(LOG_PATH) and os.path.getsize(LOG_PATH) > 30000000:
             os.replace(LOG_PATH, LOG_PATH + ".old")
