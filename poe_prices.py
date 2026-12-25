@@ -12,7 +12,7 @@ Engine commands (testing / sales tracking):
     py -I poe_prices.py engine eval         how close the engine's prices were to what sold
     py -I poe_prices.py engine price item.txt
 Settings: poe_overlay_config.json (Ctrl+D) and poe_craft_config.json (Ctrl+F), next to this file.
-Logs: engine_price_log.jsonl (only when KEEP_LOG is on), engine_watch.json, engine_sales.jsonl, engine_rate.json (last divine rate read),
+Logs, only when KEEP_LOG is on: engine_price_log.jsonl, engine_watch.json, engine_sales.jsonl. Saved: engine_rate.json (last divine rate read),
 engine_league.json (last league found), next to this file.
 
 Each part below is the code of one former file. THIS file is the one to edit: the old checker's own pricing and the old-vs-engine
@@ -20,7 +20,7 @@ Each part below is the code of one former file. THIS file is the one to edit: th
 """
 import os, subprocess, sys, types
 
-VERSION = "1.0.60"
+VERSION = "1.0.61"
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 _PARTS = {}
@@ -971,7 +971,7 @@ def saved_rate(league=None):
         return None
 
 LOG_PATH = os.path.join(HERE, "engine_price_log.jsonl")      # own log: the scheduled review of the old checker doesn't see it
-KEEP_LOG = False   # the price log is for testing prices: build_share.py switches it off in the public file
+KEEP_LOG = False   # the price log and the sales tracking are for testing prices: build_share.py switches both off in the public file
 WATCH_PATH = os.path.join(HERE, "engine_watch.json")
 SALES_PATH = os.path.join(HERE, "engine_sales.jsonl")
 MIN_LIKE = 5           # widen the "like yours" search until at least this many are listed
@@ -3728,6 +3728,8 @@ def _write_json(path, data):
 
 
 def _watch_add(entry):
+    if not KEEP_LOG:
+        return
     try:
         with _locked(WATCH_PATH):
             w = json.load(open(WATCH_PATH, encoding="utf-8")) if os.path.exists(WATCH_PATH) else []
@@ -3991,8 +3993,6 @@ DEFAULTS = {
     "auto_rate": True,                # look up today's chaos-per-divine rate from the trade site; the last rate read is saved and used if a lookup fails
     "rate_refresh_minutes": 30,
     "craft_advisor": False,           # after the price, check which bench crafts / 6-link upgrade are worth doing (10-20 s, extra searches)
-    "track_sales": True,              # in the background, re-run past checks' searches (1 every few minutes, only while you aren't checking)
-                                      # to see which listings sold: engine_sales.jsonl, scored with `eval`
 }
 
 # the look (your picks from the mockups, 2026-12-25; the drawings are in mockups/)
@@ -4500,7 +4500,7 @@ class App:
             threading.Thread(target=self.preload, daemon=True).start()
             if self.cfg.get("auto_rate") or self.auto_league:
                 threading.Thread(target=self.rate_loop, daemon=True).start()
-            if self.cfg.get("track_sales") and hasattr(self.checker, "track"):
+            if self.cfg.get("track_sales") and getattr(self.checker, "KEEP_LOG", False):   # never in the public file, also with an old settings file
                 threading.Thread(target=self.sales_loop, daemon=True).start()
             if self.KEEP_PRICES and hasattr(self.checker, "warm_prices"):
                 threading.Thread(target=self.prices_loop, daemon=True).start()
