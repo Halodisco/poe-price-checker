@@ -28,7 +28,8 @@ UPDATES (patches)
   that, make a text file launcher.json next to the .exe with   {"update_url": "off"}   and delete it to get updates again.
 
 NOTES
-  It prices rares and uniques from trade site listings; gems, currency and divination cards use poe.ninja prices.
-  Magic and normal items are not supported.
+  It prices rares and uniques from trade site listings; gems, currency, fragments and divination
+  cards use poe.ninja prices.
+  Scarabs and magic or normal items are not supported.
   It searches the official trade site; it spaces its searches to stay under GGG's rate limits.
   Don't price-check very fast for long stretches, or the trade site may lock you out for a few minutes.
