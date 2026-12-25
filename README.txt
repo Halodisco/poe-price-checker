@@ -23,6 +23,8 @@ UPDATES (patches)
     - put it in a folder named "patch" next to the .exe and start the .exe.
   The window shows "Updated to version ...". The previous version is kept as poe_prices.py.bak
   (to undo: delete poe_prices.py and rename poe_prices.py.bak to poe_prices.py).
+  An undone version is not downloaded again; the next newer one is. An .exe older than 1.0.55 does download it again: to stop
+  that, make a text file launcher.json next to the .exe with   {"update_url": "off"}   and delete it to get updates again.
 
 NOTES
   It searches the official trade site; it spaces its searches to stay under GGG's rate limits.
