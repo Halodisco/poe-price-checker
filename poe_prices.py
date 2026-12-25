@@ -20,7 +20,7 @@ Each part below is the code of one former file. THIS file is the one to edit: th
 """
 import os, subprocess, sys, types
 
-VERSION = "1.0.57"
+VERSION = "1.0.58"
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 _PARTS = {}
@@ -666,6 +666,36 @@ def add_ninja(out, it, league, rate):
     return out
 
 
+VAAL_TIP = 1.25   # the Vaal Orb tip is shown only when the AVERAGE result is worth at least this many times the gem...
+VAAL_TIP_MIN = 5   # ...and at least this many chaos more
+
+
+def vaal_tip(text, league, rate, name, lvl, q, corrupted, price):
+    """A gem at its highest level that is worth a Vaal Orb gamble, the likely loss first. Wiki (Vaal Orb): level, quality, Vaal version
+    and nothing are 1 in 4 each, level goes up or down (so 1 in 8 for the extra one). Results without a known price count as 0 in the
+    average (reviewer, 2026-12-25: comparing only the best prize told people to gamble gems that lose on average)."""
+    if corrupted or not re.search(r"^Level:\s*\d+\s*\(Max\)", text, re.M):
+        return ""
+    show = lambda c: "%g div" % round(c / rate, 2) if c >= rate else "%dc" % round(c) if c >= 1 else "1c"
+    gems = [l for l in ninja_lines(league, "SkillGem") if l.get("corrupted") and (l.get("count") or 0) >= NINJA_MIN_COUNT
+            and (l.get("listingCount") or 0) >= NINJA_MIN_COUNT]
+    worth = lambda nm, level, qs: max((l["chaosValue"] for l in gems if l.get("name") == nm and l.get("gemLevel") == level
+                                       and (l.get("gemQuality") or 0) in qs), default=None)
+    up, vaal, same = worth(name, lvl + 1, [q]), worth("Vaal " + name, lvl, [q]), worth(name, lvl, [q])
+    if same is None or up is None:
+        return ""
+    if up / 8 + (vaal or 0) / 4 + same / 4 < max(VAAL_TIP * price, price + VAAL_TIP_MIN):
+        return ""
+    wins = [(1, "1 in 8 makes level %d (%s)" % (lvl + 1, show(up)))] if up > price else []
+    if vaal is not None and vaal > price:
+        wins.append((2, "1 in 4 makes Vaal %s (%s)" % (name, show(vaal))))
+    # the rest is worth at most: unchanged, a better quality (up to 23%), or a Vaal version that isn't worth more than mine
+    rest = max(x for x in (same, worth(name, lvl, range(q, min(23, q + 10) + 1)), vaal if vaal is not None and vaal <= price else None) if x is not None)
+    # (a better quality alone can be worth more than the gem: Faster Casting 75c, 158c at 23%)
+    left = "about %s or less" % show(rest) if rest <= 1.1 * price else "about %s, or up to %s with better quality" % (show(same), show(rest))
+    return "Vaal Orb gamble, can't be undone: %d in 8 leave it at %s, %s" % (8 - sum(w for w, _ in wins), left, ", ".join(x for _, x in wins))
+
+
 def gem_check(text, league, rate):
     """Skill / support gems: poe.ninja's price for the same gem, level, quality and corruption (no trade searches)."""
     lines = [l.strip() for l in text.splitlines() if l.strip()]
@@ -699,6 +729,8 @@ def gem_check(text, league, rate):
                                                           "" if pq == q else "; your quality %d%% is priced as %d%%" % (q, pq))
     out["confidence"] = "High" if out["total"] >= 20 and pq == q else "Medium"
     out["low_conf"] = ""
+    if (pick.get("count") or 0) >= NINJA_MIN_COUNT:
+        out["tip"] = vaal_tip(text, league, rate, name, lvl, q, corrupted, pick["chaosValue"])
     if (pick.get("count") or 0) < NINJA_MIN_COUNT:
         out["confidence"], out["low_conf"] = "Low", "poe.ninja has few data points for this gem (it hides it on its site)"
     return out
@@ -938,6 +970,10 @@ SALES_PATH = os.path.join(HERE, "engine_sales.jsonl")
 MIN_LIKE = 5           # widen the "like yours" search until at least this many are listed
 GAP_CHAOS = 5           # two prices this many chaos apart (and far apart in share) really disagree
 NINJA_GAP = 3          # uniques: more than this many times away from poe.ninja's price lowers the confidence one step
+SMALL_STATS = 3        # a rare with one stat that matters: up to this many small ones are searched too (see key_stats)
+SMALL_FEW = 20         # ...and fewer items than this with all of them: checked against the main stat alone (see jewel_check)
+SMALL_SKIP = re.compile(r"evasion rating|to armour|leeched as|regenerate ")   # nobody picks an item for a small roll of these
+NO_OTHER_RINGS = "explicit.stat_64726306"   # "Can't use other Rings"
 RARE_KEYS = 6          # key stats per rare in the search (eighth review, 2026-12-11)
 LIFE_FROM_STR = True   # the trade site's "total maximum Life" counts Strength / 2 (checked live 2026-11-08: +55 life +35 str matched 60+)
 WEAPON_CLASSES = {"Wands", "Daggers", "Rune Daggers", "Sceptres", "Staves", "Warstaves", "Bows", "Claws", "One Hand Swords",
@@ -1662,6 +1698,15 @@ def key_stats(it, mods, role):
                 # 60%: a floor, not a cut-off - between 60% and mine the weight-3 comparison grades it (review, 2026-12-11)
                 floors.append({"label": "%s %d+ (same kind of base)" % (name[main], defs[main] * 6 // 10), "kind": "defence_floor",
                                "def": main, "value": defs[main] * 6 // 10, "weight": 0, "quality": None, "range": None})
+    if it["rarity"] == "Rare" and not every and not it["base"].endswith("Cluster Jewel") and len([k for k in keys if k["kind"] != "enchant"]) == 1:
+        # ONE stat that matters (Entropy Circle, your report 2026-12-25: a ring with 123 resistance, 29 strength and 60 mana was searched
+        # by resistance alone: 10,000 rings, 1c, while with strength they start at 5c): its best small stats join the search as
+        # "minor", as on a jewel: weighed as before, and the first left out when too few match
+        small = sorted((e for e in ignored if e.get("kind") in ("total", "mod") and e.get("ids") and e.get("weight", 0) >= 1 and not e.get("base_imp")
+                        and (e.get("tier") or 1) < 6 and not SMALL_SKIP.search(e["label"].lower())),
+                       key=lambda e: -e["weight"])[:SMALL_STATS]
+        ignored = [e for e in ignored if not any(e is x for x in small)]
+        keys += [dict(e, minor=True, label=re.sub(r" \(low tier \d+\)$", "", e["label"])) for e in small]
     keys.sort(key=score, reverse=True)
     # uniques: all their rolls; rares: RARE_KEYS
     # rares: up to RARE_KEYS (eighth review, 2026-12-11: with 4, the stat that mattered was often the one cut - Cataclysm Road's
@@ -1939,6 +1984,9 @@ def build(it, keys, mode, widen=1.0, need=None, near=False, also=None):
         q["stats"] = [{"type": "count", "value": {"min": max(1, need - held)}, "filters": [f for g in q["stats"] for f in g["filters"]]}]
     must += [[{"id": i} for i in ids] for ids in it.get("foulborn_rest") or []]   # the same Foulborn version (see foulborn_keys)
     must += it.get("version_rest") or []   # the same version of a unique that has several
+    if it["class"] == "Rings" and it["rarity"] == "Rare" and not any("use other Rings" in x for x in it.get("mod_lines") or []):
+        # a ring that rules out a second one is another thing: cheap, with double the stats (your call, 2026-12-25)
+        q["stats"].append({"type": "not", "filters": [{"id": NO_OTHER_RINGS}]})
     for f in must:
         q["stats"].append({"type": "and", "filters": f} if len(f) == 1 else {"type": "count", "value": {"min": 1}, "filters": f})
     if wf:
@@ -2507,8 +2555,8 @@ def jewel_check(out, main, rate):
     a, b = out.get("suggested_chaos"), main.get("suggested_chaos")
     if not a or not b or b * 1.5 > a:
         return out
-    main["notes"] = "; ".join(x for x in ("jewels with every one of your stats ask %s, but ones with the same main stats start at %s" % (
-        fmt(a, rate), fmt(b, rate)), main.get("notes")) if x)
+    main["notes"] = "; ".join(x for x in ("%s with every one of your stats ask %s, but ones with the same main stats start at %s" % (
+        "jewels" if "Jewel" in (out.get("base") or "") else "items", fmt(a, rate), fmt(b, rate)), main.get("notes")) if x)
     main["searches"] = list(out.get("searches") or []) + [("main stats only, " + s[0],) + tuple(s[1:]) for s in main.get("searches") or []]
     return main
 
@@ -3121,10 +3169,17 @@ def _check(text, league, rate, me="", craft=None, six=False, limit=None, main_on
                 out["confidence"] = "Low"   # the limit is close, or the site failed: the price as it was
         else:
             out["confidence"] = "Low"   # only small stats: a handful of asking prices for a jewel few people look for
+    elif it["rarity"] == "Rare" and not is_jewel(it) and limit is None and not main_only and not craft and (out.get("suggested_chaos") or 0) >= JEWEL_CHECK \
+            and any(k.get("minor") for k in keys) and new_flow and found[0][0] < SMALL_FEW:
+        try:
+            out = jewel_check(out, _check(text, league, rate, me, craft, six, main_only=True), rate)
+        except Exception:
+            out["confidence"] = "Low"   # the limit is close, or the site failed: the price as it was
     if lone and priced and priced < lone[1] and out.get("suggested_chaos") == priced:   # (another price = one of the checks above replaced it)
         out["confidence"] = "Low" if lone[1] >= LONE_LOW * lone[0] or out.get("confidence") == "Low" else "Medium"
-        out["notes"] = "; ".join(x for x in ("only one as good as yours is listed for %s, the next %s %s" % (
-            fmt(lone[0], rate), "is" if len(lone) == 2 else "are", " and ".join(fmt(c, rate) for c in lone[1:])), out.get("notes")) if x)
+        # on the box's gold line, no longer in the small grey notes (your call, 2026-12-25)
+        out["tip"] = "only one as good as yours is listed for %s, the next %s %s" % (
+            fmt(lone[0], rate), "is" if len(lone) == 2 else "are", " and ".join(fmt(c, rate) for c in lone[1:]))
     return ninja_check(out, rate)
 
 
@@ -3500,13 +3555,24 @@ def check(text, league, *args, **kwargs):
         _log({"kind": "error", "error": str(e), "league": league, "item": text[:4000]})
         raise
     _log({"kind": "price", "name": out.get("name"), "base": out.get("base"), "price": out.get("suggested_chaos"), "confidence": out.get("confidence"),
-          "summary": out.get("summary"), "level": out.get("level"), "notes": out.get("notes"), "low_conf": out.get("low_conf"),
+          "summary": out.get("summary"), "level": out.get("level"), "notes": out.get("notes"), "tip": out.get("tip"), "low_conf": out.get("low_conf"),
           "seconds": round(time.time() - t0, 1), "item": text[:4000],
           "keys": out.pop("_keys", None), "role": out.get("role"), "fetched": _compact(out.pop("_fetched", None))})
     w = out.pop("_watch", None)
     if w and out.get("suggested_chaos") is not None:
         _watch_add({"time": _now(), "league": league, "name": out["name"], "price": out["suggested_chaos"], "query": w["query"], "seen": w["seen"]})
     return out
+
+
+def craftable(out):
+    """Is there anything for `advise` to check? (the box's Craft button): a free prefix / suffix, or fewer than 6 links."""
+    it = (out.get("_ctx") or {}).get("it")
+    if not it or out.get("suggested_chaos") is None or it.get("corrupted") or it.get("mirrored"):
+        return False
+    if it["class"] in base.LINK_CLASSES and it.get("links", 0) < 6:
+        return True
+    return bool(it["rarity"] == "Rare" and base.craft_group(it["class"]) and it.get("headers") and not it.get("crafted_n")
+                and (it["prefixes"] < 3 or it["suffixes"] < 3))
 
 
 def advise(out, league, *args, **kwargs):
@@ -3876,8 +3942,15 @@ DEFAULTS = {
                                       # to see which listings sold: engine_sales.jsonl, scored with `eval`
 }
 
-BG, FG, DIM, GOLD, GREEN, WARN, LINE = "#161c26", "#d8dde6", "#8a94a6", "#e6c36a", "#7fd18b", "#e0a030", "#2c3647"
-CHIP_ON, CHIP_ON_FG, CHIP_OFF, CHIP_OFF_FG, TIER_BG, TIER_FG = "#1e3324", "#9fe0aa", "#3a2e16", "#e6c36a", "#e6c36a", "#1a1408"
+# the look (your picks from the mockups, 2026-12-25; the drawings are in mockups/)
+BG, FG, DIM, GOLD, WARN = "#222a33", "#f3f3f5", "#a9b6c4", "#e9bd4f", "#f0b84a"
+CELL, CELL_OVER, DARK, DASH, TIP = "#2f3a46", "#3d4c5c", "#151b22", "#7d8a99", "#f4c542"
+EDGE = "#151b22"   # what the box's smooth outer edge fades to (it can't fade into the game: tkinter windows have no soft edges)
+KEY = "#010203"    # this exact colour is see-through
+KIND_COLOURS = {"Rare": "#f3d45c", "Unique": "#f0914c", "Gem": "#45d0c3", "Magic": "#93a5ff", "Currency": "#d3bd8c", "Divination Card": "#8fcdea"}
+# the first one the PC has is used (they come with Windows, but a player may have removed one)
+FONTS = {"price": ("Impact", "Segoe UI Black", "Arial Black"), "text": ("Franklin Gothic Medium", "Segoe UI Semibold", "Segoe UI"),
+         "tab": ("Segoe UI Black", "Arial Black", "Segoe UI")}
 
 
 # ---------------------------------------------------------------- formatting (no GUI, easy to test)
@@ -3888,83 +3961,131 @@ def fmt_price(c, rate):
 def ago(days):
     if days < 1:
         return "today"
-    if days < 14:
-        return "%d d ago" % days
     if days < 60:
-        return "%d wk ago" % (days // 7)
+        return "%d d ago" % days
     return "%d mo ago" % (days // 30)
 
 
-# ---------------------------------------------------------------- the price chart (where the listings sit, your price marked)
-# d = items [(price, colour)], mine, rate, lo, hi, frac(p) = 0..1 on a log scale
+def short_price(c, rate):
+    """For the listings: "1.05 div", "40c"."""
+    d = c / rate
+    return ("%.2f" % d if d < 10 else "%.1f" % d).rstrip("0").rstrip(".") + " div" if d >= 1 else "%dc" % round(c) if c >= 1 else "%.2gc" % c
 
 
-def _short(p, rate):
-    return "%.1f div" % (p / rate) if p >= rate else "%dc" % round(p) if p >= 1 else "%.1gc" % p
+def item_kind(text):
+    """"Rare", "Unique", "Gem"... for the tab: the item's rarity line, or its class for the items without one (Viscera)."""
+    m = re.search(r"^Rarity:\s*(.+?)\s*$", text or "", re.M) or re.search(r"^Item Class:\s*(.+?)\s*$", text or "", re.M)
+    return m.group(1) if m else ""
 
 
-def _xp(d, W, pad=8):
-    return lambda p: pad + d["frac"](p) * (W - 2 * pad)
+# ---- the wording of the stats: "102% increased Spell Critical Strike Chance" -> "Increased Spell Critical Strike Chance: 102%"
+SMALL = {"to", "of", "with", "and", "or", "while", "you", "your", "per", "as", "on", "in", "the", "a", "an", "for", "are", "is", "when", "if", "from", "have", "at", "by", "during", "against"}
+NUM = r"[+-]?\d+(?:\.\d+)?%?\+?(?: to \d+(?:\.\d+)?%?)?"
 
 
-def chart_gauge(cv, W, H, d):
-    """Cheap to dear as a coloured bar with a pointer at your price."""
-    x, y0, y1 = _xp(d, W), 14, 24   # pointer above the bar, the cheapest and dearest listing under its ends
-    seg = 40
-    for i in range(seg):   # green (cheap) to gold to orange (dear)
-        t = i / (seg - 1)
-        a, b = ((0x7f, 0xd1, 0x8b), (0xe6, 0xc3, 0x6a)) if t < 0.5 else ((0xe6, 0xc3, 0x6a), (0xe0, 0x70, 0x40))
-        u = t * 2 if t < 0.5 else (t - 0.5) * 2
-        col = "#%02x%02x%02x" % tuple(int(a[k] + (b[k] - a[k]) * u) for k in range(3))
-        cv.create_rectangle(8 + (W - 16) * i / seg, y0, 8 + (W - 16) * (i + 1) / seg + 1, y1, outline="", fill=col)
-    if d["mine"]:
-        xm = x(d["mine"])
-        cv.create_polygon(xm, y0 - 1, xm - 6, y0 - 10, xm + 6, y0 - 10, fill=FG, outline="")
-    cv.create_text(8, y1 + 10, text=_short(d["lo"], d["rate"]), anchor="w", fill=DIM, font=("Consolas", 8))
-    cv.create_text(W - 8, y1 + 10, text=_short(d["hi"], d["rate"]), anchor="e", fill=DIM, font=("Consolas", 8))
+def title_case(s):
+    w = s.split()
+    return " ".join(x if i and x.lower() in SMALL else x[:1].upper() + x[1:] for i, x in enumerate(w))
 
 
-GAUGE_H = 44
+def read_stat(s):
+    """A stat as the box shows it: the wording first, then the value (display only, never for searching)."""
+    r = _read(s)
+    m = re.match(r"^(.*): ([^:]*?)((?: \([^()]*\))+)$", r, re.S)
+    return m.group(1) + m.group(3) + ": " + m.group(2) if m else r
 
-def build_content(out, rate):
-    """Turn the price checker's result into what the overlay shows."""
-    c = {"title": out.get("name", ""), "base": out.get("base", ""), "main": "", "main_color": FG, "label": "",
-         "notes": "", "rows": [], "link": out.get("link"), "tips": []}
+
+def _read(s):
+    """'102% increased Spell Critical Strike Chance' -> 'Increased Spell Critical Strike Chance: 102%': always the wording, a colon, the value."""
+    m = re.match(r"^(.*?)((?: \([^()]*\))*)$", s, re.S)
+    core, tail = re.sub(r"\bcrit\b", "critical strike", m.group(1), flags=re.I).strip(), m.group(2)
+    if re.fullmatch(r"\D+ \d+\+?(?: / \D+ \d+\+?)+", core):   # armour 263 / evasion 263
+        q = [x.rsplit(" ", 1) for x in core.split(" / ")]; return " / ".join(title_case(a) for a, _ in q) + tail + ": " + " / ".join(b for _, b in q)
+    who = ""
+    for pat, name in ((r"^small passives grant: ", "Small Passives "), (r"^Added Small Passive Skills (?:have|grant:?) ", "Small Passives "), (r"^Minions (?:deal|have) ", "Minions "), (r"^(?=Minions )Minions ", "Minions ")):
+        n = re.match(pat, core, re.I)
+        if n:
+            who, core = who + name, core[n.end():]
+    if " / " in core:
+        return " / ".join(who + _read(x) for x in core.split(" / ")) + tail
+    m = re.match(r"^(.*?)(?:supported by |Grants )Level (\d+) (.+)$", core, re.I)
+    if m: return who + ("Supported by " if "upported" in core else "Grants ") + title_case(m.group(3)) + ": Level " + m.group(2) + tail
+    m = re.match(r"^(.*?) within (\d+) metres (.+)$", core, re.I)
+    if m: return who + title_case(m.group(1) + " " + m.group(3)) + " within: " + m.group(2) + " metres" + tail
+    m = re.match(r"^1 Added Passive Skill is (.+)$", core)
+    if m: return who + "Added Passive Skill: " + m.group(1) + tail
+    m = re.match(r"^2 Added Passive Skills are (.+)$", core)
+    if m: return who + "Added " + title_case(m.group(1)) + ": 2" + tail
+    m = re.match(r"^Regenerate (%s) (?:of )?(.+?) per second(.*)$" % NUM, core, re.I)
+    if m: return who + title_case(m.group(2) + " regenerated per second" + m.group(3)) + ": " + m.group(1) + tail
+    m = re.match(r"^Gain (%s) (?:of )?(.+?) (as|per|when|on|for|if|while) (.+)$" % NUM, core)
+    if m: return who + title_case("%s gained %s %s" % (m.group(2), m.group(3), m.group(4))) + ": " + m.group(1) + tail
+    skip = re.match(r"^With at least \d+ [^,]*, ", core, re.I)
+    m = re.compile(r"(?<![\w.])%s(?![\w.])" % NUM).search(core, skip.end() if skip else 0)
+    if not m: return who + title_case(core) + tail
+    v, before, after = m.group(0), core[:m.start()].strip(), core[m.end():].strip()
+    before = re.sub(r"^(Adds|Has)$", "", before)
+    after = re.sub(r"^(to|of) ", "", after) if not before or v[0] == "+" else re.sub(r"^of ", "", after)
+    if v[0] == "+" and not re.search(r"level", core, re.I): v = v[1:]
+    return who + title_case((before + " " + after).strip()) + ": " + v + tail
+
+
+def stat_text(s):
+    try:
+        return read_stat(s)
+    except Exception:
+        return s
+
+
+def upper_first(s):
+    return s if s.startswith("poe.ninja") else s[:1].upper() + s[1:]
+
+
+NONE_CHEAPER = ("-", "none as good listed cheaper", "", True)   # (your call, 2026-12-25)
+
+
+def build_content(out, rate, text=""):
+    """Turn the price checker's result into what the overlay shows. text = the copied item (for the tab)."""
+    c = {"title": out.get("name", ""), "base": upper_first(re.sub(r"^Gem: ", "", out.get("base", ""))), "main": "", "main_color": FG, "label": "",
+         "notes": "", "rows": [], "link": out.get("link"), "tips": [], "kind": item_kind(out.get("_text") or text)}
+    if c["base"] == c["title"]:
+        c["base"] = ""
     if out.get("dead"):
         c["tips"].append(("Useless on this item type (not searched): " + "; ".join(out["dead"]), WARN))
-    oa = out.get("open_affixes")
-    if oa:
-        c["tips"].append(("%d open affix%s (%d prefix, %d suffix): room to craft, try Ctrl+F" % (oa["prefix"] + oa["suffix"], "es" if oa["prefix"] + oa["suffix"] > 1 else "", oa["prefix"], oa["suffix"]), DIM))
-    # layout B (compact): price + confidence, a strip showing where the listings sit, one line on what was matched, then the listings
-    clean = lambda s: s.replace("+#% to ", "").replace("+# to ", "").replace("#% ", "").replace("# ", "").strip()
-    if out.get("summary"):
-        c["summary"] = "Matched: " + out["summary"].replace("+-", "±")
-    if out.get("left_out"):
-        c["left_out"] = "Left out to find enough items: " + ", ".join(clean(x) for x in out["left_out"])
-    # the key stats as chips (green = searched, gold = left out), with the tier like Awakened's badges. The chips replace the
-    # "Matched:" / "Left out" lines; a summary that says something else (e.g. "any 4 of ...") stays.
+    if out.get("tip"):
+        c["tip"] = upper_first(out["tip"])
+    summary = (out.get("summary") or "").replace("+-", "±")
+    # the key stats in boxes, with their tier; one left out to find enough items says so. They replace the "Matched:" / "Left out"
+    # lines; a summary that says something else (e.g. "any 4 of ...") stays
     if out.get("stats"):
-        cut = lambda s: s if len(s) <= 40 else s[:39] + "…"
-        c["chips"] = [(cut(s), ("T%d" % t) if t else "", on) for s, t, on in out["stats"]]
-        c.pop("left_out", None)
-        if out.get("summary", "").startswith(", ".join(s for s, _, on in out["stats"] if on)):
-            c.pop("summary", None)
-    skip = [clean(x) for x in out.get("ignored", [])] + ["%s (no trade stat)" % x for x in out.get("unmatched", [])]
+        c["stats"] = [(stat_text(s + ("" if on else " (left out)")), ("T%d" % t) if t else "", on) for s, t, on in out["stats"]]
+        if summary.startswith(", ".join(s for s, _, on in out["stats"] if on)):
+            summary = ""
+        summary = re.sub(r"^(any \d+) of: .*", r"\1 of these stats", summary, flags=re.S)
+    if summary.strip().startswith("(roll quality"):   # no stat was searched: nothing in front of it
+        summary = ""
+    if summary.startswith("poe.ninja"):   # said next to the price
+        summary = ""
+    skip = [stat_text(x) for x in out.get("ignored", [])] + ["%s (no trade stat)" % x for x in out.get("unmatched", [])]
     if skip:
         c["not_searched"] = "Not searched: " + ", ".join(skip)
+    # notes, without the everyday "priced as an attack / spell / minion item" and the gem's "poe.ninja variant", said next to the
+    # price. The log keeps them for testing (your call, 2026-12-11)
+    notes = [n for n in (out.get("notes") or "").split("; ") if n and not n.startswith(("priced as a", "poe.ninja variant"))]
+    loud = [n for n in notes if n.startswith(("your league could not", "today's divine rate"))]   # the price itself may be wrong
+    if loud:
+        c["warn"] = "; ".join(upper_first(n) for n in loud)
+    c["notes"] = upper_first("; ".join(n for n in notes if n not in loud))
     if out.get("suggested_chaos") is None:
-        c["main"], c["main_color"], c["label"] = "No close matches", WARN, "price this one manually"
-        if out.get("notes"):
-            c["notes"] = out["notes"]
-        c["searches"] = [(label.replace("+-", "±"), n) for label, n in out.get("searches", [])]
-        if c.get("summary"):
-            c["summary"] = c["summary"].replace("Matched:", "Searched:", 1)
+        c["main"], c["main_color"], c["label"] = "No close matches", WARN, "Price this one manually"
+        steps = [label.replace("+-", "±") for label, _ in out.get("searches", [])]
+        c["tips"] += [("Searched: " + "; ".join(steps), DIM)] if steps else []
+        c["summary"] = "Searched: " + summary if summary and not c.get("stats") else ""
         return c
-    c["main"], c["main_color"] = fmt_price(out["suggested_chaos"], rate), GREEN
-    c["mine"] = out["suggested_chaos"]   # marked on the price chart
+    c["main"], mine = fmt_price(out["suggested_chaos"], rate), out["suggested_chaos"]
     if out.get("range_chaos"):   # a key stat was left out: floor (items without it) - roof (items as good or better on everything)
-        short = lambda x: "%.1f div" % (x / rate) if x >= rate else "%dc" % round(x)
-        c["main"] = "%s - %s" % (short(out["range_chaos"][0]), short(out["range_chaos"][1]))
+        c["main"] = "%s - %s" % tuple(short_price(x, rate) for x in out["range_chaos"])
+        mine = out["range_chaos"][0]
     elif out.get("at_least"):   # only weaker items listed: a floor, nothing as good or better to set the top
         c["main"] = "at least " + c["main"]
     total = out.get("total", 0)
@@ -3981,20 +4102,26 @@ def build_content(out, rate):
         c["label"] = src   # the engine's own wording for the unusual cases (capped / at least / poe.ninja / viscera rolls)
     if src.startswith("poe.ninja"):
         c["side"] = "%d listed on poe.ninja" % total
+    if c["label"] == "poe.ninja price":   # said next to the price
+        c["label"] = ""
+    if summary.startswith("nothing listed has all your"):   # said once: the price is a range or "at least", the rows show the weaker ones
+        c["label"], summary = summary, ""
+    # not said, the rows and the "yours" line show it (your call, 2026-12-25: this area was too busy): the better item that mine is
+    # priced under, and "20 listed as good as yours ...", a second count next to "6 similar listed". The log keeps the count
+    if re.match(r"(capped |set )?under a (clearly better item|better item|jewel with higher rolls)", c["label"]):
+        c["label"] = ""
+    if re.match(r"\d+ listed (as good as|close to) yours", summary):
+        summary = ""
+    c["label"] = upper_first(c["label"])
+    c["summary"] = upper_first(summary)
     # no High / Medium / Low badge or "LOW CONFIDENCE" line (your rule, 2026-12-10): the listings below already show which are
     # better, close or weaker than yours. The confidence is still worked out and logged (engine_price_log.jsonl) for testing.
-    # notes, without the everyday "priced as an attack / spell / minion item". The log keeps it for testing (your call, 2026-12-11)
-    notes = [n for n in (out.get("notes") or "").split("; ") if n and not n.startswith("priced as a")]
-    if notes:
-        c["notes"] = "; ".join(notes)
     # the 10 cheapest, plus always the ones the price comes from or is capped by (10 cheaper weaker items pushed the as-good
     # listing that set the price out of the box: bug hunt, 2026-12-11)
     priced = [l for l in out.get("listings", []) if l.get("chaos") is not None]
     rows = sorted(priced, key=lambda l: l["chaos"])[:10]
-    rows = sorted(rows + [l for l in priced if (l.get("used") or l.get("match") or l.get("cap")) and not any(l is r for r in rows)],
-                  key=lambda l: l["chaos"])
-    # for the gauge: each listing's price and kind (green = the 3 the price comes from)
-    c["strip"] = [(l["chaos"], GOLD if l.get("cap") else GREEN if l.get("used") else (WARN if l.get("more_mods") else DIM)) for l in rows]
+    keep = lambda l: bool(l.get("used") or l.get("match") or l.get("cap"))
+    rows += [l for l in priced if keep(l) and not any(l is r for r in rows)]
     # no "sets the price" / "yours is priced under it" wording in the box (your call, 2026-12-18): the row says what the listing
     # is, not what it did to the price (the log keeps the full note)
     unset = lambda s: re.sub(r"(:\s*)?(it )?sets the price|:\s*yours (is priced one step under it|can't go lower|goes under it)", "", s).strip(" :,")
@@ -4006,9 +4133,19 @@ def build_content(out, rate):
                      else ("worse than yours" if 1 - l["worse"] + l["better"] < 1 else "without one of your stats") if l.get("lacks_top")
                      else "worse: about %d%% weaker than yours" % round(l["worse"] * 100) if (l.get("worse") or 0) > 0.05
                      else "")   # (every search is instant buyout: no "in person" listings any more)
-    # (price, age, tag, price colour): green = the 3 the price comes from; the tag says why a listing is different from mine
-    c["rows"] = [(l["shown"] if l.get("shown") else fmt_price(l["chaos"], rate), ago(l.get("age_days", 0)), tag(l),
-                  GOLD if l.get("cap") else GREEN if l.get("used") else FG) for l in rows]
+    def said(l):   # shorter: "worse: about 25% weaker than yours" -> "about 25% weaker than yours"
+        s = re.sub(r"^worse: ", "", tag(l))
+        s = re.sub(r"^better than yours \((about \d+% better)\)$", r"\1 than yours", s)
+        return re.sub(r"^better than yours: the most", "better: the most", s)
+    worse = lambda l: not l.get("cap") and tag(l).startswith(("worse", "without one"))
+    rows.sort(key=lambda l: (l["chaos"], not worse(l)))
+    c["rows"] = [(l["shown"] if l.get("shown") else short_price(l["chaos"], rate), said(l), ago(l.get("age_days", 0)), keep(l)) for l in rows]
+    # where the gold "yours" line goes: under the cheaper listings, and under the worse ones asking the same
+    if rows:
+        c["yours"] = sum(1 for l in rows if l["chaos"] < mine - 0.01 or (abs(l["chaos"] - mine) <= 0.01 and worse(l)))
+        if not c["yours"]:   # nothing above the line: a grey row says so, with a dash and no price, so it can't pass for a listing
+            c["rows"].insert(0, NONE_CHEAPER)
+            c["yours"] = 1
     return c
 
 
@@ -4017,40 +4154,56 @@ SURE_CRAFT = 5   # a craft priced from fewer listings than this is only a "maybe
 
 
 def build_advice(adv, rate):
-    """Lines (text, colour) for the craft-advisor section: what each bench craft or a 6-link adds to the price, after its cost."""
-    lines, base = [], adv.get("base")
+    """The craft results: {"rows": what each craft or a 6-link adds after its cost, best first, "notes": the ones that add nothing...}."""
+    rows, notes, base = [], [], adv.get("base")
     worth = lambda net: net >= max(3, 0.1 * (base or 0))   # a chaos or two isn't worth the trip to the bench
-    few = lambda n: "" if n >= SURE_CRAFT else "  (maybe: only %d listed)" % n
-    lk = adv.get("links")
+
+    def row(label, sub, r, costs):
+        sure = r["n"] >= SURE_CRAFT
+        rows.append({"gain": "+" + short_price(r["net"], rate), "label": label, "sub": sub if sure else "maybe: only %d listed" % r["n"],
+                     "sells": "sells for " + short_price(r["price"], rate), "costs": "costs " + costs, "sure": sure, "net": r["net"]})
+    lk, small = adv.get("links"), []
     if lk:
         if lk["price"] is None:
-            lines.append(("6-link: nothing comparable listed, can't judge", DIM))
+            notes.append("6-link: nothing comparable listed, can't judge")
         elif lk["net"] is None:
-            lines.append(("6-link: sells ~%s, minus about 1500 fusings%s" % (fmt_price(lk["price"], rate), few(lk["n"])), DIM))
+            notes.append("6-link: sells for %s, minus about 1500 fusings" % short_price(lk["price"], rate))
+        elif worth(lk["net"]):
+            row("6-link", "bench, about 1500 fusings", lk, short_price(lk["cost"], rate))
         else:
-            ok = worth(lk["net"])
-            lines.append(("6-link: sells ~%s, costs ~%s: %s%s" % (fmt_price(lk["price"], rate), fmt_price(lk["cost"], rate),
-                          "+" + fmt_price(lk["net"], rate) if ok else "not worth it", few(lk["n"])),
-                          DIM if not ok else GREEN if lk["n"] >= SURE_CRAFT else WARN))
+            notes.append("6-link: not worth it (sells for %s, costs %s)" % (short_price(lk["price"], rate), short_price(lk["cost"], rate)))
     crafts = adv.get("crafts", [])
-    judged = [c for c in crafts if c.get("price") is not None]
-    gains = [c for c in judged if worth(c["net"])]
-    for c in sorted(gains, key=lambda c: (c["n"] < SURE_CRAFT, -c["net"])):
-        cost = "costs %s" % (c["cost_text"] if c["cost"] is None or c["cost"] >= 1 else "under 1c")
-        lines.append(("%s (%s): sells ~%s, %s: +%s%s" % (c["label"], c["side"], fmt_price(c["price"], rate), cost, fmt_price(c["net"], rate), few(c["n"])),
-                      GREEN if c["n"] >= SURE_CRAFT else WARN))
-    if judged and not gains:
-        lines.append(("Not worth crafting: %s add%s little or nothing" % (", ".join(c["label"] for c in judged), "s" if len(judged) == 1 else ""), DIM))
-    elif len(judged) > len(gains):
-        lines.append(("Little or no gain: " + ", ".join(c["label"] for c in judged if c not in gains), DIM))
+    for c in crafts:
+        if c.get("price") is not None:
+            if worth(c["net"]):
+                row(c["label"], c["side"], c, c["cost_text"] if c["cost"] is None or c["cost"] >= 1 else "under 1c")
+            else:
+                small.append(c["label"])
+    rows.sort(key=lambda r: (not r["sure"], -r["net"]))
+    if small and not rows:
+        notes.append("Not worth crafting: %s add%s little or nothing" % (", ".join(small), "s" if len(small) == 1 else ""))
+    elif small:
+        notes.append("Little or no gain: " + ", ".join(small))
     blind = [c["label"] for c in crafts if c.get("price") is None]
     if blind:
-        lines.append(("Nothing comparable listed with: " + ", ".join(blind), DIM))
+        notes.append("Nothing comparable listed with: " + ", ".join(blind))
     if adv.get("untested"):
-        lines.append(("%d weaker option%s not tested (search limit)" % (adv["untested"], "s" if adv["untested"] > 1 else ""), DIM))
-    for n in adv.get("notes", []):
-        lines.append((n[:1].upper() + n[1:], DIM))
-    return lines or [("No craft or link upgrade to check for this item", DIM)]
+        notes.append("%d weaker option%s not tested (search limit)" % (adv["untested"], "s" if adv["untested"] > 1 else ""))
+    notes += [upper_first(n) for n in adv.get("notes", [])]
+    if not rows and not notes:
+        notes = ["No craft or link upgrade to check for this item"]
+    return {"rows": rows, "notes": notes}
+
+
+CHECKING = {"rows": [], "notes": [], "wait": "Checking crafts and links... (10 to 20 seconds)"}
+
+
+def craft_content(out, craft, rate, text=""):
+    """The craft box: the item with its price as it is now, then `craft` (CHECKING, build_advice's result, or just notes)."""
+    price = out.get("suggested_chaos")
+    return {"title": out.get("name", "") or "Craft advisor", "base": out.get("base", ""), "kind": item_kind(out.get("_text") or text),
+            "main": fmt_price(price, rate) if price is not None else "", "side": "as it is now", "label": "", "notes": "", "rows": [], "link": None,
+            "craft": craft, "hold": bool(craft.get("wait")), "patient": True}
 
 
 # ---------------------------------------------------------------- Windows helpers
@@ -4174,6 +4327,33 @@ def hotkey_thread(q, key, only_in_game=True):
             q.put(("hotkey",))
 
 
+def sharp_text():
+    """Draw in real screen pixels: otherwise Windows stretches the box (blurred) on a screen with display scaling. Before the first window."""
+    try:
+        ctypes.windll.shcore.SetProcessDpiAwareness(1)
+    except Exception:
+        pass
+
+
+def screen_area(pos, window):
+    """(left, top, right, bottom) of the screen the mouse is on, without the taskbar."""
+    try:
+        user32, wintypes = win_api()
+
+        class Info(ctypes.Structure):
+            _fields_ = [("size", wintypes.DWORD), ("screen", wintypes.RECT), ("work", wintypes.RECT), ("flags", wintypes.DWORD)]
+        info = Info(size=ctypes.sizeof(Info))
+        find = user32.MonitorFromPoint
+        find.argtypes, find.restype = [wintypes.POINT, wintypes.DWORD], wintypes.HANDLE
+        user32.GetMonitorInfoW.argtypes = [wintypes.HANDLE, ctypes.c_void_p]
+        if user32.GetMonitorInfoW(find(wintypes.POINT(int(pos[0]), int(pos[1])), 2), ctypes.byref(info)):   # 2 = the nearest screen
+            r = info.work
+            return r.left, r.top, r.right, r.bottom
+    except Exception:
+        pass
+    return 0, 0, window.winfo_screenwidth(), window.winfo_screenheight()
+
+
 def no_activate(window):
     """Stop the overlay from stealing keyboard focus from the game."""
     try:
@@ -4204,6 +4384,28 @@ def load_checker(cfg):
     return sys.modules["poe_price_engine"]   # the engine, bundled in poe_prices.py (there is no separate checker file any more)
 
 
+class BoxFont:
+    """The little of tkinter.font that the box needs: the .exe people already have doesn't contain that module (2026-12-25)."""
+    made = 0
+
+    def __init__(self, root, family, size, weight):
+        BoxFont.made += 1
+        self.tk, self.name = root.tk, "boxfont%d" % BoxFont.made
+        self.tk.call("font", "create", self.name, "-family", family, "-size", size, "-weight", weight)
+
+    def __str__(self):
+        return self.name
+
+    def measure(self, text):
+        return int(self.tk.call("font", "measure", self.name, text))
+
+    def metrics(self, what):
+        return int(self.tk.call("font", "metrics", self.name, "-" + what))
+
+    def actual(self, what):
+        return self.tk.call("font", "actual", self.name, "-" + what)
+
+
 class App:
     def __init__(self, cfg, checker, demo=False):
         import tkinter as tk
@@ -4221,11 +4423,16 @@ class App:
         self.auto_league = str(cfg.get("league", "auto")).strip().lower() == "auto"
         self.league = None if self.auto_league else cfg["league"]  # "auto": found from your characters (see update_league)
         self.league_known = not self.auto_league   # False = not found yet, or only the last one found in an earlier run
+        if os.name == "nt":
+            sharp_text()
         self.root = tk.Tk()
         self.root.withdraw()
+        self.scale = self.root.winfo_fpixels("1i") / 96.0   # Windows' display scaling: 1.25 = 125%
+        self.fonts, self.families, self.pictures = {}, set(), {}
         self.q = queue.Queue()
         self.win, self.pos, self.token, self.busy = None, (0, 0), 0, False
-        self.cur = {}
+        self.cur, self.text = {}, ""
+        self.out, self.craft_id, self.craft_box = {}, 0, None   # the last result, the craft check that may still report, its box
 
     # ---- start-up
     def run(self):
@@ -4359,13 +4566,12 @@ class App:
                     self.show_text("Overlay error", ev[1])
                 elif ev[0] == "result" and ev[1] == self.token:
                     self.on_result(ev[2], ev[1])
-                elif ev[0] == "advice" and ev[1] == self.token:
-                    self.on_advice(ev[2])
-                elif ev[0] == "advice_error" and ev[1] == self.token:
-                    self.cur["advice"] = [("Craft advisor failed: " + ev[2], WARN)]
-                    self.show(self.cur)
+                elif ev[0] == "advice" and ev[1] == self.craft_id:
+                    self.on_advice(build_advice(ev[2], self.rate))
+                elif ev[0] == "advice_error" and ev[1] == self.craft_id:
+                    self.on_advice({"rows": [], "notes": ["The craft check failed: " + ev[2]], "failed": True})
                 elif ev[0] == "error" and ev[1] == self.token:
-                    self.show_text("Could not price this item", ev[2])
+                    self.show_text("Could not price this item", ev[2], item_kind(self.text))
         except queue.Empty:
             pass
         self.root.after(50, self.pump)
@@ -4375,6 +4581,7 @@ class App:
         if self.busy:
             return
         self.busy = True
+        self.craft_id += 1   # a craft check still running stops: it would make this one wait, or draw over it
         self.pos = cursor_pos()
         try:
             self.clip = self.root.clipboard_get()   # what you had copied: put back after the item is read
@@ -4423,8 +4630,9 @@ class App:
     def price(self, text):
         self.token += 1
         token = self.token
+        self.text = text
         first = [l.strip() for l in text.splitlines() if l.strip()]
-        self.show_text("Checking prices%s..." % (" (%s)" % self.league if self.league else ""), "  ".join(first[2:4]) if len(first) > 3 else "")
+        self.show_text("Checking prices%s..." % (" (%s)" % self.league if self.league else ""), "  ".join(x for x in first[2:4] if x.strip("-")) if len(first) > 3 else "", item_kind(text))
 
         def work():
             try:
@@ -4451,26 +4659,56 @@ class App:
         threading.Thread(target=work, daemon=True).start()
 
     def on_result(self, out, token):
-        self.cur = build_content(out, self.rate)
-        if self.cfg.get("craft_advisor") and out.get("_ctx") and out.get("fair_chaos"):
-            self.cur["advice"] = [("Craft advisor: checking crafts and links...", DIM)]
-            self.start_advice(out, token)
+        self.out, self.craft_box, self.in_craft = out, None, False
+        self.cur = build_content(out, self.rate, self.text)
+        if self.checker and self.checker.craftable(out):
+            self.cur["go_craft"] = self.open_craft
+            if self.cfg.get("craft_advisor"):   # (a setting, off by default) checked right away, shown under the listings
+                self.cur["craft"] = CHECKING
+                self.start_advice(out)
         self.show(self.cur)
 
-    def on_advice(self, adv):
-        self.cur["advice"] = build_advice(adv, self.rate)
-        self.show(self.cur)
+    # ---- the Craft button: the same check as Ctrl+F, on the item that was just priced
+    def open_craft(self):
+        self.in_craft = True
+        if self.craft_box is None:   # (pressed again later: the result is kept, no new searches)
+            self.craft_box = self.craft_view(CHECKING)
+            self.start_advice(self.out)
+        self.show(self.craft_box)
 
-    def start_advice(self, out, token):
+    def craft_view(self, craft):
+        return dict(craft_content(self.out, craft, self.rate, self.text), back=self.back_to_price)
+
+    def back_to_price(self):
+        self.in_craft = False   # a check still running goes on: its result is ready when Craft is pressed again
+        self.show(dict(self.cur, patient=True))
+
+    in_craft = False
+
+    def on_advice(self, craft):
+        if self.cur.get("craft"):   # the automatic one
+            self.cur["craft"] = craft
+            self.show(dict(self.cur, patient=True))
+            return
+        box = self.craft_view(craft)
+        self.craft_box = None if craft.get("failed") else box   # failed: Craft tries again
+        if self.in_craft:
+            self.show(box)
+
+    def start_advice(self, out):
+        self.craft_id += 1
+        me = self.craft_id
+
         def work():
             try:
-                adv = self.checker.advise(out, self.league, self.rate, self.cfg["accounts"], should_stop=lambda: self.token != token)
-                self.q.put(("advice", token, adv))
+                adv = self.checker.advise(out, self.league, self.rate, self.cfg["accounts"], should_stop=lambda: self.craft_id != me)
+                self.q.put(("advice", me, adv))
             except Exception as e:
-                self.q.put(("advice_error", token, str(e)))
+                self.q.put(("advice_error", me, str(e)))
         threading.Thread(target=work, daemon=True).start()
 
-    # ---- drawing
+    # ---- drawing: the whole box is one canvas (your design from the mockups, 2026-12-25). Round shapes are small smooth-edged pictures
+    #      (a tkinter shape has jagged edges); everything outside the box's outline is the see-through colour KEY.
     def close(self, redraw=False):
         if self.win is not None:
             try:
@@ -4478,8 +4716,10 @@ class App:
             except Exception:
                 pass
             self.win = None
-            if os.name == "nt" and not redraw:
-                self.root.after(60, self.nudge)
+            if not redraw:
+                self.craft_id += 1   # a craft check still running stops, and can't open the box again
+                if os.name == "nt":
+                    self.root.after(60, self.nudge)
 
     def nudge(self):
         try:
@@ -4487,154 +4727,324 @@ class App:
         except Exception:
             pass
 
-    def show_text(self, title, text):
-        self.show({"title": title, "base": "", "main": "", "main_color": FG, "label": "", "notes": text, "rows": [], "link": None})
+    def show_text(self, title, text, kind=""):
+        self.show({"title": title, "base": "", "main": "", "label": "", "notes": text, "rows": [], "link": None, "kind": kind})
+
+    def font(self, role, size):
+        """A font of the box, size in pixels at 100%. A PC without one of them gets the next best that it has."""
+        if (role, size) not in self.fonts:
+            if not self.families:
+                self.families = {f.lower() for f in self.root.tk.splitlist(self.root.tk.call("font", "families"))}
+            name = next((n for n in FONTS[role] if n.lower() in self.families), "Segoe UI")
+            self.fonts[role, size] = BoxFont(self.root, name, -self.px(size), "bold" if name == "Segoe UI" else "normal")
+        return self.fonts[role, size]
+
+    def px(self, n):
+        return max(1, int(round(n * self.scale)))
+
+    def picture(self, key, w, h, cover, fill, under, see_through=False):
+        """A small smooth-edged picture: cover(x, y) = how much of that pixel is the shape (0..1). Kept, so it is made only once."""
+        if key not in self.pictures:
+            a, b = ([int(c[i:i + 2], 16) for i in (1, 3, 5)] for c in (fill, under))
+            mix = {}
+            img = self.tk.PhotoImage(master=self.root, width=w, height=h)
+            holes, rows = [], []
+            for y in range(h):
+                row = []
+                for x in range(w):
+                    t = int(round(min(1.0, max(0.0, cover(x, y))) * 16))
+                    if t not in mix:
+                        mix[t] = "#%02x%02x%02x" % tuple((a[i] * t + b[i] * (16 - t)) // 16 for i in range(3))
+                    if see_through and t < 5:
+                        holes.append((x, y))
+                    row.append(mix[t])
+                rows.append("{" + " ".join(row) + "}")
+            img.put(" ".join(rows), to=(0, 0))
+            for x, y in holes:
+                img.tk.call(img.name, "transparency", "set", x, y, True)
+            self.pictures[key] = img
+        return self.pictures[key]
+
+    def rounded(self, cv, x, y, w, h, r, fill, under, corners="nw ne sw se", see_through=False, tags=()):
+        """A filled rectangle with smooth round corners; the corners not named stay square. under: the colour around it (or left, right)."""
+        left, right = under if isinstance(under, tuple) else (under, under)
+        r = min(r, h // 2, w // 2)
+        corners = corners.split()
+        cv.create_rectangle(x + r, y, x + w - r, y + h, fill=fill, width=0, tags=tags)
+        cv.create_rectangle(x, y + r, x + w, y + h - r, fill=fill, width=0, tags=tags)
+        for c in ("nw", "ne", "sw", "se"):
+            cx, cy = x if c[1] == "w" else x + w - r, y if c[0] == "n" else y + h - r
+            if c not in corners:
+                cv.create_rectangle(cx, cy, cx + r, cy + r, fill=fill, width=0, tags=tags)
+                continue
+            mx, my = r if c[1] == "w" else 0, r if c[0] == "n" else 0   # the middle of the corner's circle, inside the picture
+            cover = lambda i, j: r - math.hypot(i + 0.5 - mx, j + 0.5 - my) + 0.5
+            around = left if c[1] == "w" else right
+            cv.create_image(cx, cy, anchor="nw", image=self.picture((c, r, fill, around, see_through), r, r, cover, fill, around, see_through), tags=tags)
+
+    def words(self, cv, x, y, s, font, fill, anchor="nw", width=0, tags=()):
+        """Draws a text, returns the y under it."""
+        i = cv.create_text(x, y, text=s, font=font, fill=fill, anchor=anchor, width=width, justify="right" if anchor[-1] == "e" else "left", tags=tags)
+        return cv.bbox(i)[3]
+
+    def button(self, cv, x, y, s, go, right=False):
+        """A round button; returns its width. (Drawn, not a tk.Button: those can't be round.)"""
+        px, f = self.px, self.font("text", 13)
+        w, h = f.measure(s) + 2 * px(15), px(26)
+        x = x - w if right else x
+        n = "b%d" % len(cv.find_all())
+        for state, fill in (("over", CELL_OVER), ("up", DARK)):
+            self.rounded(cv, x, y, w, h, h // 2, fill, BG, tags=(n, n + state))
+        cv.create_text(x + w // 2, y + h // 2, text=s, font=f, fill=FG, tags=(n, n + "text"))
+        top = lambda state: (cv.tag_raise(n + state), cv.tag_raise(n + "text"))
+        cv.tag_bind(n, "<Enter>", lambda e: (cv.config(cursor="hand2"), top("over")))
+        cv.tag_bind(n, "<Leave>", lambda e: (cv.config(cursor=""), top("up")))
+        cv.tag_bind(n, "<ButtonRelease-1>", lambda e: self.root.after_idle(go))
+        return w
 
     def show(self, c):
-        tk = self.tk
-        self.close(redraw=True)
-        w = tk.Toplevel(self.root)
+        """Draw a box (what build_content / craft_content made) next to the place where the key was pressed."""
+        old = self.win   # closed at the end, so switching between price and craft doesn't flicker
+        tk, px = self.tk, self.px
+        w = tk.Toplevel(self.root, bg=KEY)
         self.win = w
         w.overrideredirect(True)
         w.attributes("-topmost", True)
         try:
-            w.attributes("-alpha", 1.0)   # solid: at 0.96 the game's text showed through the box
+            w.attributes("-transparentcolor", KEY)
         except Exception:
             pass
-        outer = tk.Frame(w, bg=GOLD, padx=1, pady=1)
-        outer.pack()
-        f = tk.Frame(outer, bg=BG, padx=12, pady=10)
-        f.pack()
-        wrap = 380
-        head = tk.Frame(f, bg=BG)
-        head.pack(fill="x")
-        tk.Label(head, text=c["title"], bg=BG, fg=GOLD, font=("Segoe UI", 12, "bold"), anchor="w", justify="left", wraplength=wrap - 80).pack(side="left")
-        if c["base"]:
-            tk.Label(f, text=c["base"], bg=BG, fg=DIM, font=("Segoe UI", 9), anchor="w").pack(fill="x")
-        def two_cols(left, right, lcol=FG, rcol=DIM, size=9):
-            r = tk.Frame(f, bg=BG)
-            r.pack(fill="x")
-            tk.Label(r, text=left if len(left) <= 44 else left[:43] + "…", bg=BG, fg=lcol, font=("Consolas", size), anchor="w").pack(side="left")
-            tk.Label(r, text=right, bg=BG, fg=rcol, font=("Consolas", size), anchor="e").pack(side="right", padx=(10, 0))
-
+        W, L, T = px(400), px(14), px(20)   # the box's width; where its cells and its text start
+        R, inner = W - L, W - 2 * L
+        text = self.font("text", 13)
+        cv = tk.Canvas(w, width=W, height=10, bg=KEY, highlightthickness=0, bd=0)
+        cv.pack()
+        kind = c.get("kind") or ""
+        tab_h = px(30) if kind else 0
+        y = tab_h + px(12)
+        line = lambda s, fill=DIM, size=13, gap=4: self.words(cv, T, y + px(gap), s, self.font("text", size), fill, width=W - 2 * T)
+        # ---- the name, its base after it when both fit on one line
+        name, small = self.font("text", 17), self.font("text", 16)
+        title, base = c["title"], c["base"]
+        beside = base and name.measure(title) + px(5) + small.measure("- " + base) <= W - 2 * T
+        end = self.words(cv, T, y, title, name, "#ffffff", width=W - 2 * T)
+        if beside:
+            cv.create_text(T + name.measure(title) + px(5), y + name.metrics("ascent") - small.metrics("ascent"), text="- " + base, font=small, fill=DIM, anchor="nw")
+        elif base:
+            end = self.words(cv, T, end, base, small, DIM, width=W - 2 * T)
+        y = end
+        # ---- the price: as big as fits, next to how many are listed
         if c["main"]:
-            tk.Frame(f, bg=LINE, height=1).pack(fill="x", pady=6)
-            top = tk.Frame(f, bg=BG)
-            top.pack(fill="x")
-            tk.Label(top, text=c["main"], bg=BG, fg=c["main_color"], font=("Segoe UI", 22, "bold"), anchor="w").pack(side="left")
-            if c.get("side"):
-                tk.Label(top, text=c["side"], bg=BG, fg=DIM, font=("Segoe UI", 9)).pack(side="left", padx=(10, 0), pady=(10, 0))
+            side, room = c.get("side"), W - 2 * T
+            side_w = self.font("text", 12).measure(side) + px(12) if side else 0
+            sizes = (54, 48, 42, 37, 32)
+            size = next((n for n in sizes if self.font("price", n).measure(c["main"]) + side_w <= room), None)
+            under = size is None and side   # too wide for both: how many are listed goes on a line of its own
+            size = size or next((n for n in sizes if self.font("price", n).measure(c["main"]) <= room), 26)
+            big = self.font("price", size)
+            # Impact has empty space above and below its figures: the line is as high as the figures plus a little
+            top, tall = y + px(14), int(round(px(size) * 0.79))
+            foot = top + tall
+            cv.create_text(T - px(1), foot - big.metrics("ascent"), text=c["main"], font=big, fill=c.get("main_color") or FG, anchor="nw")
+            if side and not under:
+                f = self.font("text", 12)
+                cv.create_text(W - T, foot - f.metrics("ascent"), text=side, font=f, fill=DIM, anchor="ne")
+            y = foot + px(5)
+            if under:
+                y = line(side, size=12, gap=0)
             if c["label"]:
-                tk.Label(f, text=c["label"], bg=BG, fg=DIM, font=("Segoe UI", 9), anchor="w", justify="left", wraplength=wrap).pack(fill="x")
-        if c.get("strip") and len(c["strip"]) >= 2:  # cheap-to-dear gauge, your price marked
-            cv = tk.Canvas(f, width=wrap, height=GAUGE_H, bg=BG, highlightthickness=0)
-            cv.pack(fill="x", pady=(12, 10))
-            prices = [p for p, _ in c["strip"]]
-            lo, hi = math.log(max(min(prices), 0.5)), math.log(max(max(prices), 0.5))
-            chart = {"items": sorted(c["strip"]), "mine": c.get("mine"), "rate": self.rate, "lo": min(prices), "hi": max(prices),
-                     "frac": lambda p: min(1.0, max(0.0, (math.log(max(p, 0.5)) - lo) / (hi - lo))) if hi > lo else 0.5}
-
-            def draw(event=None, cv=cv, chart=chart):
-                cv.delete("all")
-                chart_gauge(cv, max(cv.winfo_width(), 50), GAUGE_H, chart)
-            cv.bind("<Configure>", draw)
-        chip_holder = None
-        if c.get("chips"):   # the key stats: green = searched, gold = left out; the tier in a small gold badge
-            chip_holder = tk.Frame(f, bg=BG)   # filled at the end, once the box's real width is known
-            chip_holder.pack(fill="x", pady=(2, 0))
-        if c.get("summary"):
-            tk.Label(f, text=c["summary"], bg=BG, fg=DIM, font=("Segoe UI", 9), anchor="w", justify="left", wraplength=wrap).pack(fill="x", pady=(4, 0))
-        for text, col in c.get("tips", []):
-            tk.Label(f, text=text, bg=BG, fg=col, font=("Segoe UI", 9), anchor="w", justify="left", wraplength=wrap).pack(fill="x", pady=(4, 0))
-        if c.get("left_out"):
-            tk.Label(f, text=c["left_out"], bg=BG, fg=WARN, font=("Segoe UI", 8), anchor="w", justify="left", wraplength=wrap).pack(fill="x", pady=(4, 0))
-        if c.get("not_searched"):
-            tk.Label(f, text=c["not_searched"], bg=BG, fg=DIM, font=("Segoe UI", 8), anchor="w", justify="left", wraplength=wrap).pack(fill="x", pady=(2, 0))
-        if c.get("searches"):  # no match: what each search found
-            tk.Frame(f, bg=LINE, height=1).pack(fill="x", pady=6)
-            two_cols("SEARCH", "FOUND", DIM, DIM, 8)
-            for label, n in c["searches"]:
-                two_cols(label, str(n))
+                y = line(c["label"], FG)
+        for s in (c.get("warn"), c.get("tip")):   # something that makes the price less sure, or one line worth acting on
+            if s:
+                y += px(9)
+                d = px(20)
+                self.rounded(cv, T, y, d, d, d // 2, TIP, BG)
+                cv.create_text(T + d // 2, y + d // 2, text="!", font=self.font("tab", 14), fill="#1c1708")
+                y = max(y + d, self.words(cv, T + d + px(10), y + px(1), s, text, FG, width=W - 2 * T - d - px(10)))
+        if c.get("stats"):
+            y = self.draw_stats(cv, c["stats"], L, y + px(9), inner)
+        for s, col in [(c.get("summary"), DIM)] + c.get("tips", []) + [(c.get("not_searched"), DIM)]:
+            if s:
+                y = line(s, col, 12, 6)
         if c.get("notes"):
-            tk.Label(f, text=c["notes"], bg=BG, fg=DIM, font=("Segoe UI", 8), anchor="w", justify="left", wraplength=wrap).pack(fill="x", pady=(4, 0))
-        if c.get("rows"):  # cheapest similar listings; green = the ones the price comes from
-            tk.Frame(f, bg=LINE, height=1).pack(fill="x", pady=6)
-            hdr = tk.Frame(f, bg=BG)
-            hdr.pack(fill="x")
-            tk.Label(hdr, text="PRICE", bg=BG, fg=DIM, font=("Consolas", 8), width=24, anchor="w").pack(side="left")
-            tk.Label(hdr, text="LISTED", bg=BG, fg=DIM, font=("Consolas", 8), anchor="w").pack(side="left")
-            for text, age, tag, pcol in c["rows"]:
-                r = tk.Frame(f, bg=BG)
-                r.pack(fill="x")
-                tk.Label(r, text=text, bg=BG, fg=pcol, font=("Consolas", 10), width=19, anchor="w").pack(side="left")
-                tk.Label(r, text=age, bg=BG, fg=DIM, font=("Consolas", 10), width=11, anchor="w").pack(side="left")
-                if tag:
-                    tk.Label(r, text=tag, bg=BG, fg=WARN, font=("Consolas", 10), anchor="w").pack(side="left")
-        if c.get("advice"):
-            tk.Frame(f, bg=LINE, height=1).pack(fill="x", pady=6)
-            tk.Label(f, text="CRAFT ADVISOR", bg=BG, fg=GOLD, font=("Segoe UI", 9, "bold"), anchor="w").pack(fill="x")
-            for text, col in c["advice"]:
-                tk.Label(f, text=text, bg=BG, fg=col, font=("Segoe UI", 9), anchor="w", justify="left", wraplength=wrap).pack(fill="x", pady=(2, 0))
-        bar = tk.Frame(f, bg=BG)
-        bar.pack(fill="x", pady=(8, 0))
-        if c.get("link"):
-            tk.Button(bar, text="Open trade site", command=lambda: webbrowser.open(c["link"]), bg=LINE, fg=FG, relief="flat", padx=8).pack(side="left")
-        tk.Button(bar, text="Close", command=self.close, bg=LINE, fg=FG, relief="flat", padx=8).pack(side="right")
-        if chip_holder is not None:
-            self.lay_chips(chip_holder, c["chips"], f)
+            y = line(c["notes"], DIM, 12 if c["main"] else 13, 6)
+        if c.get("rows"):
+            y = self.draw_rows(cv, c["rows"], c.get("yours"), L, y + px(9), inner)
+        if c.get("craft"):
+            y = self.draw_craft(cv, c["craft"], L, y, inner)
+        # ---- the buttons
+        y += px(12)
+        used = L
+        if c.get("back"):
+            used += self.button(cv, L, y, "Back to price", c["back"])
+        elif c.get("link"):
+            used += self.button(cv, L, y, "Open trade site", lambda: webbrowser.open(c["link"]))
+        right = R - self.button(cv, R, y, "Close", self.close, right=True)
+        if c.get("go_craft"):
+            cw = text.measure("Craft") + 2 * px(15)
+            self.button(cv, (used + right - cw) // 2 if used > L else L, y, "Craft", c["go_craft"])
+        H = y + px(26) + px(13)
+        # ---- the box itself, drawn last (its height is known now) and put behind everything
+        r = px(20)
+        self.rounded(cv, 0, tab_h, W, H - tab_h, r, BG, EDGE, "ne sw se" if kind else "nw ne sw se", True, tags="box")
+        if kind:
+            f, x = self.font("tab", 13), px(21)
+            for ch in kind.upper():   # letter by letter: tkinter has no letter spacing
+                cv.create_text(x, tab_h // 2 + px(1), text=ch, font=f, fill=KIND_COLOURS.get(kind, FG), anchor="w")
+                x += f.measure(ch) + px(1)
+            sw, x = px(44), x + px(5)
+            self.rounded(cv, 0, 0, x, tab_h + 1, r, BG, EDGE, "nw", True, tags="box")
+
+            def slope(i, j, n=8):   # the curve from the tab's top down to the box: x = 44 * (3u(1-u)^2 * .4545 + ...), y = u^2 (3 - 2u)
+                t = 0.0
+                for q in range(n):
+                    p, lo, hi = (i + (q + 0.5) / n) / sw, 0.0, 1.0
+                    for _ in range(14):
+                        u = (lo + hi) / 2
+                        bx = 3 * u * (1 - u) ** 2 * 0.4545 + 3 * u * u * (1 - u) * 0.4545 + u ** 3
+                        lo, hi = (u, hi) if bx < p else (lo, u)
+                    t += min(1.0, max(0.0, j + 1 - tab_h * lo * lo * (3 - 2 * lo))) / n
+                return t
+            cv.create_image(x, 0, anchor="nw", image=self.picture(("slope", sw, tab_h), sw, tab_h, slope, BG, EDGE, True), tags="box")
+        for i in cv.find_withtag("box")[::-1]:
+            cv.tag_lower(i)
+        left, top, right, bottom = screen_area(self.pos, w)
+        spare = [n for n, row in enumerate(c.get("rows") or []) if not row[3]]
+        if H > bottom - top and len(spare) > 1:   # taller than the screen: without the cheapest listing that doesn't set the price
+            n, yours = spare[0], c.get("yours")
+            w.destroy()
+            self.win = old
+            return self.show(dict(c, rows=c["rows"][:n] + c["rows"][n + 1:], yours=yours - 1 if yours is not None and n < yours else yours))
+        cv.config(height=H)
+        x = max(left, min(self.pos[0] + px(24), right - W - 8))
+        y = max(top, min(self.pos[1] + px(16), bottom - H - 8))
+        w.geometry("%dx%d+%d+%d" % (W, H, x, y))
         w.update_idletasks()
-        sw, sh = w.winfo_screenwidth(), w.winfo_screenheight()
-        ww, wh = w.winfo_reqwidth(), w.winfo_reqheight()
-        x = min(max(0, self.pos[0] + 24), max(0, sw - ww - 8))
-        y = min(max(0, self.pos[1] + 16), max(0, sh - wh - 8))
-        w.geometry("+%d+%d" % (x, y))
-        self.rect = (x, y, x + ww, y + wh)
         if os.name == "nt":
             no_activate(w)
-        self.born = time.time()
+        if old is not None:
+            try:
+                old.destroy()
+            except Exception:
+                pass
+        self.rect = (x, y, x + W, y + H)
+        # patient: a box that took the place of another one (Craft, Back to price). It can be much shorter, so the mouse may be far
+        # from it: the old box's place counts as near too, and a mouse that is far already doesn't close it until it has been near.
+        # hold: a craft check is running, only Close closes it
+        self.places = [self.rect] + (self.places[:3] if c.get("patient") else [])
+        self.born, self.near, self.hold = time.time(), not c.get("patient") or self.mouse_near(), bool(c.get("hold"))
         self.root.after(250, self.watch, w)
 
-    def lay_chips(self, holder, chips, f):
-        """Chips side by side, as many per line as fit in the box's width (measured: the listings make the box wider than the text)."""
-        tk = self.tk
+    def draw_stats(self, cv, stats, x, y, inner):
+        """The key stats in round boxes: wording, value, tier. Two short ones share a line; a left-out one is only an outline."""
+        px, f = self.px, self.font("text", 13)
+        gap, pad = px(4), px(11)
+        half = (inner - gap) // 2
+        tier_w = lambda t: f.measure(t) + px(8) if t else 0
+        cells = [(s, t, on, f.measure(s) + tier_w(t) + 2 * pad <= half) for s, t, on in stats]
+        while cells:
+            mate = next((n for n in range(1, len(cells)) if cells[n][3]), None) if cells[0][3] else None   # the next short one
+            now = [cells.pop(0)] + ([cells.pop(mate - 1)] if mate else [])
+            w, low = half if mate else inner, y
+            for i, (s, tier, on, _) in enumerate(now):
+                cx = x + i * (inner - half)
+                t = cv.create_text(cx + pad, y + px(3), text=s, font=f, fill=FG if on else DIM, anchor="nw", width=w - 2 * pad - tier_w(tier))
+                h = cv.bbox(t)[3] - y + px(3)
+                if on:
+                    self.rounded(cv, cx, y, w, h, px(9), CELL, BG)
+                else:
+                    self.outline(cv, cx, y, w, h, px(9))
+                cv.tag_raise(t)
+                if tier:
+                    cv.create_text(cx + w - pad, y + h // 2, text=tier, font=f, fill=DIM, anchor="e")
+                low = max(low, y + h)
+            y = low + gap
+        return y - gap
 
-        def make_chip(parent, text, tier, on):
-            chip = tk.Frame(parent, bg=CHIP_ON if on else CHIP_OFF)
-            tk.Label(chip, text=text, bg=CHIP_ON if on else CHIP_OFF, fg=CHIP_ON_FG if on else CHIP_OFF_FG,
-                     font=("Segoe UI", 8), padx=5, pady=1).pack(side="left")
-            if tier:
-                tk.Label(chip, text=tier, bg=TIER_BG, fg=TIER_FG, font=("Segoe UI", 7, "bold"), padx=3).pack(side="left", padx=(0, 3))
-            return chip
+    def outline(self, cv, x, y, w, h, r):
+        pts = []
+        for cx, cy, a in ((x + w - 1 - r, y + r, -90), (x + w - 1 - r, y + h - 1 - r, 0), (x + r, y + h - 1 - r, 90), (x + r, y + r, 180)):
+            pts += [v for d in range(0, 91, 15) for v in (cx + r * math.cos(math.radians(a + d)), cy + r * math.sin(math.radians(a + d)))]
+        cv.create_line(*pts, *pts[:2], fill=DASH, dash=(3, 3), width=1)
 
-        f.update_idletasks()
-        room = f.winfo_reqwidth() - 24   # the box's inside width (12 px padding each side)
-        line, used = None, room + 1
-        for text, tier, on in chips:
-            text = text + ("" if on else " (left out)")
-            chip = make_chip(holder, text, tier, on)   # drawn once to measure it, then placed on a line where it fits
-            chip.update_idletasks()
-            width = chip.winfo_reqwidth()
-            chip.destroy()
-            if used + width > room:
-                line = tk.Frame(holder, bg=BG)
-                line.pack(fill="x", anchor="w", pady=1)
-                used = 0
-            make_chip(line, text, tier, on).pack(side="left", padx=(0, 4))
-            used += width + 4
+    def draw_rows(self, cv, rows, yours, x, y, inner):
+        """The listings, cheapest first: price | how it compares | when it was listed. `yours`: the gold line goes above that row."""
+        px, f, p = self.px, self.font("text", 13), self.font("price", 14)
+        cell = max([px(64)] + [p.measure(r[0]) + px(20) for r in rows])
+        for n in range(len(rows) + 1):
+            if n == yours:
+                g, gw, gh = self.font("text", 12), self.font("text", 12).measure("yours") + 2 * px(12), px(19)
+                y += px(2)
+                self.rounded(cv, x, y + gh // 2 - px(1), inner - gw + px(6), px(3), px(1), GOLD, BG)
+                self.rounded(cv, x + inner - gw, y, gw, gh, gh // 2, GOLD, BG)
+                cv.create_text(x + inner - gw // 2, y + gh // 2, text="yours", font=g, fill="#1c1708")
+                y += gh + px(2)
+            if n == len(rows):
+                break
+            price, s, age = rows[n][:3]
+            age_w = f.measure(age) + px(10) if age else 0
+            t = cv.create_text(x + cell + px(10), y + px(4), text=s, font=f, fill=DIM if price == "-" else FG, anchor="nw", width=inner - cell - px(22) - age_w)
+            h = max(px(24), cv.bbox(t)[3] - y + px(3))
+            cv.move(t, 0, (h - (cv.bbox(t)[3] - cv.bbox(t)[1])) // 2 - px(4))
+            self.rounded(cv, x, y, inner, h, px(12), CELL, BG, "ne se")
+            self.rounded(cv, x, y, cell, h, px(12), DARK, (BG, CELL))
+            cv.create_text(x + cell // 2, y + h // 2, text=price, font=p, fill=DIM if price == "-" else FG)
+            cv.create_text(x + inner - px(12), y + h // 2, text=age, font=f, fill=DIM, anchor="e")
+            cv.tag_raise(t)
+            y += h + px(2)
+        return y - px(2)
+
+    def draw_craft(self, cv, craft, x, y, inner):
+        """What each craft adds, best first (in gold): the gain | which craft | what it then sells for and what it costs."""
+        px, f, g, small = self.px, self.font("text", 13), self.font("price", 18), self.font("text", 12)
+        T, rows = x + px(6), craft["rows"]
+        if craft.get("wait"):
+            y = self.words(cv, T, y + px(9), craft["wait"], f, FG, width=inner - px(12))
+        if rows:
+            y = self.words(cv, T, y + px(8), "What each craft would add, after its cost", f, FG, width=inner - px(12)) + px(2)
+        cell = max([px(66)] + [g.measure(r["gain"]) + px(16) for r in rows])
+        for n, r in enumerate(rows):
+            y += px(3)
+            right = "%s\n%s" % (r["sells"], r["costs"])
+            rw = max(small.measure(s) for s in right.split("\n")) + px(24)
+            width = inner - cell - px(11) - rw
+            a = cv.create_text(x + cell + px(11), y + px(5), text=r["label"], font=f, fill=FG, anchor="nw", width=width)
+            b = cv.create_text(x + cell + px(11), cv.bbox(a)[3], text=r["sub"], font=small, fill=DIM, anchor="nw", width=width)
+            h = max(px(43), cv.bbox(b)[3] - y + px(5))
+            gold = n == 0 and r["sure"]
+            self.rounded(cv, x, y, inner, h, px(14), CELL, BG, "ne se")
+            self.rounded(cv, x, y, cell, h, px(14), GOLD if gold else DARK, (BG, CELL))
+            cv.create_text(x + cell // 2, y + h // 2, text=r["gain"], font=g, fill="#1c1708" if gold else FG)
+            cv.create_text(x + inner - px(12), y + h // 2, text=right, font=small, fill=DIM, anchor="e", justify="right")
+            cv.tag_raise(a)
+            cv.tag_raise(b)
+            y += h
+        for s in craft["notes"]:
+            y = self.words(cv, T, y + px(7), s, f, DIM, width=inner - px(12))
+        return y
+
+    places = []
+
+    def mouse_near(self):
+        if os.name != "nt":
+            return True
+        (x, y), far = cursor_pos(), self.px(220)
+        return any(l - far <= x <= r + far and t - far <= y <= b + far for l, t, r, b in self.places)
 
     def watch(self, w):
         """Close the box after a while, or when the mouse moves well away from it."""
         if self.win is not w:
             return
-        if time.time() - self.born > float(self.cfg["auto_close_seconds"]):
-            self.close()
-            return
-        if os.name == "nt":
-            x, y = cursor_pos()
-            l, t, r, b = self.rect
-            if x < l - 220 or x > r + 220 or y < t - 220 or y > b + 220:
+        if not self.hold:
+            if time.time() - self.born > float(self.cfg["auto_close_seconds"]):
                 self.close()
                 return
+            if os.name == "nt":
+                near = self.mouse_near()
+                if self.near and not near:
+                    self.close()
+                    return
+                self.near = near
         self.root.after(250, self.watch, w)
 
 
@@ -4675,26 +5085,19 @@ class CraftApp(ov.App):
     """Same window and hotkey handling as the price overlay, but it only shows craft advice (no price, no listings)."""
     KEEP_PRICES = False
 
-    def box(self, out, lines, note):
-        c = {"title": out.get("name", "") or "Craft advisor", "base": out.get("base", ""), "main": "", "main_color": ov.FG, "label": "",
-             "notes": note, "rows": [], "link": None, "advice": lines}
-        self.cur = c
-        self.show(c)
-
     def on_result(self, out, token):
+        self.out, self.in_craft = out, True
         if not out.get("_ctx"):
-            self.box(out, [("Nothing to check for this item", ov.DIM)], "")
+            self.show(self.craft_view({"rows": [], "notes": ["Nothing to check for this item"]}))
             return
-        self.base_out = out
-        self.box(out, [("Checking crafts and links... (10-20 seconds)", ov.DIM)], "")
-        self.start_advice(out, token)
+        self.show(self.craft_view(ov.CHECKING))
+        self.start_advice(out)
 
-    def on_advice(self, adv):
-        out = getattr(self, "base_out", {})
-        base = adv.get("base")
-        note = "Worth ~%s as it is now. Gains are after the bench cost." % ov.fmt_price(base, self.rate) if base else \
-               "This item has no price as it is now, so crafts can't be compared"
-        self.box(out, ov.build_advice(adv, self.rate), note)
+    def craft_view(self, craft):
+        box = dict(ov.craft_content(self.out, craft, self.rate, self.text), link=self.out.get("link"))
+        if not box["main"] and not craft.get("wait"):
+            box["notes"] = "This item has no price as it is now, so crafts can't be compared"
+        return box
 
 
 def main():
