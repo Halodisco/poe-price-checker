@@ -20,7 +20,7 @@ Each part below is the code of one former file. THIS file is the one to edit: th
 """
 import os, subprocess, sys, types
 
-VERSION = "1.0.58"
+VERSION = "1.0.59"
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 _PARTS = {}
@@ -331,6 +331,12 @@ def load_stats():
         for ty in ("explicit", "implicit"):
             if (site_text, ty) in _stats and (item_text, ty) not in _stats:
                 _stats[(item_text, ty)] = dict(_stats[(site_text, ty)], sign=sign)
+    # "Grants Level 22 Intimidating Cry Skill" / "+0.2 metres to Melee Strike Range if..." on the item, "Grants Level # Intimidating Cry" /
+    # "+# metre to..." on the site: neither was searched (2026-12-25)
+    # (not the Aspects: a beast craft anyone can add. Searched, a quiver with Aspect of the Crab got no price at all)
+    for (t, ty), d in list(_stats.items()):
+        for item_text in ([t + " skill"] if re.match(r"grants level # (?!aspect of|.*\bskill\b)[^\n]+$", t) else []) + ([t.replace("# metre ", "# metres ")] if "# metre " in t else []):
+            _stats.setdefault((item_text, ty), d)
     # stats with fixed numbers in their text ("1 Added Passive Skill is ...", "Grants Level 20 ...") can't be found once the item's numbers
     # become '#': add a '#' version of each. "mask" marks which numbers are real values; fixed numbers are not searched as values.
     alias = {}
@@ -982,7 +988,11 @@ ARMOUR = {"Gloves", "Boots", "Helmets", "Body Armours", "Shields"}
 
 # ------------------------------------------------------------------------------------------------------------- 1. the item
 NUM = r"-?\d+(?:\.\d+)?"
-VAL = re.compile(r"(%s)(?:\((%s)-(%s)\))?" % (NUM, NUM, NUM))
+# "10(20)% increased Elemental Damage" = an old roll of a mod that is a fixed 20 today: it read as "#(#)%", no trade stat (2026-12-25)
+VAL = re.compile(r"(%s)(?:\((%s)(?:-(%s))?\))?" % (NUM, NUM, NUM))
+
+
+INFLUENCE = re.compile(r"^(Searing Exarch|Eater of Worlds|Shaper|Elder|Crusader|Hunter|Redeemer|Warlord|Synthesised|Fractured) Item$")   # a label, not a mod
 
 
 def parse_mods(text):
@@ -1021,14 +1031,14 @@ def parse_mods(text):
         # "Name: value" lines are item properties - except an enchant ("Added Small Passive Skills grant: 12% increased Fire Damage")
         # ...and a cluster jewel's rolled "Added Small Passive Skills also grant: +18 to Evasion" (Dusk Stone: skipped, so listings
         # that have the same lines counted as better than mine)
-        if k is None or (": " in l and k != "enchant" and not l.startswith("Added Small Passive Skills also grant")) or l in ("Corrupted", "Mirrored", "Unidentified") or l.startswith(("Item Class", "Rarity", "Note")):
+        if k is None or (": " in l and k != "enchant" and not l.startswith("Added Small Passive Skills also grant")) or l in ("Corrupted", "Mirrored", "Unidentified") or l.startswith(("Item Class", "Rarity", "Note")) or INFLUENCE.match(l):
             continue
         l = re.sub(r"\s+— Unscalable Value$", "", l)
         text_line = l
         vals, rngs = [], []
         for mm in VAL.finditer(l):
             vals.append(float(mm.group(1)))
-            rngs.append((float(mm.group(2)), float(mm.group(3))) if mm.group(2) is not None else None)
+            rngs.append((float(mm.group(2)), float(mm.group(3) or mm.group(2))) if mm.group(2) is not None else None)
         if not adv and not vals and not tag:
             continue  # plain copy: lines without numbers are flavour text / properties, not mods
         # where the roll sits in its range, 0 (worst) to 1 (best). A roll OUTSIDE today's range (an old item: +1% where the mod
@@ -1130,8 +1140,14 @@ def totals(it, mods):
                 for name in t:
                     if t[name] != before.get(name, 0):
                         best_tier[name] = min(best_tier.get(name, 99), m["tier"])
-    if LIFE_FROM_STR and t.get("str"):
+    # ...only on top of real life: 62 strength alone gave an amulet "total life 31", its most important stat, while strength was
+    # counted already (Carrion Noose, 2026-12-25). A listing with only strength then looked as if it had life mine lacks
+    if LIFE_FROM_STR and t.get("str") and t.get("life"):
         t["life"] += t["str"] / 2
+    # "+1 to Level of Socketed Gems" raises fire, cold, bow... gems too, and the site's totals count it: "+1 all, +2 cold" is 3 cold
+    if t.get("gems:all"):
+        for name in [n for n in t if n.startswith("gems:") and n != "gems:all"]:
+            t[name] += t["gems:all"]
     return {k: round(v, 2) for k, v in t.items() if v > 0}, used, best_tier
 
 
@@ -1251,7 +1267,7 @@ def fill(key, vals):
     return re.sub("#", lambda _: "%g" % vals.pop(0) if vals else "#", key)
 
 
-ONE_MORE = re.compile(r"^(.*\bfires? )an additional (Arrow|Projectile)\b(.*)$", re.I)
+ONE_MORE = re.compile(r"^(.*\b(?:fires?|pierce) )an additional (Arrow|Projectile|Target)\b(.*)$", re.I)
 SKILL_MOD = re.compile(r"^grants level # .+ skill$|^trigger level # .+ when |^curse enemies with .+ on hit"
                        r"|^socketed gems are supported by level # ")   # Pandemonium Mitts: two Elder supports ranked under 39 life
 
@@ -1435,6 +1451,8 @@ def key_stats(it, mods, role):
             # a high single attribute (+59 Dex / +46 Int) is searched, at the lowest key weight so it's the first left out if nothing
             # matches (Bramble Grasp, 2026-12-19: both were ignored at weight 2; Awakened PoE Trade searched them)
             wt = max(wt, 3)
+        if name == "str" and (v or 0) >= 60 and it["rarity"] == "Unique" and not tots.get("life"):
+            wt = max(wt, 3)   # (it was searched as "total life" made from this strength: Extractor Mentis, 2026-12-25)
         # "+12 to all Attributes" is three totals of 12: searched once, or leaving out that one mod would take three steps
         again = every and wt < 3 and name in ("str", "dex", "int") and v in attrs and multi_attr
         if name == "life" and v < 30 and not any("maximum life" in m["key"].lower() for m in mods if m["key"] in in_total):
@@ -1498,7 +1516,30 @@ def key_stats(it, mods, role):
     for m in mods:
         if part_of_skill(m) and m["vals"]:
             skill_extra[m["key"]] = skill_extra.get(m["key"], 0) + sum(m["vals"]) / len(m["vals"])
+    # two rolled mods of one stat ("35% increased Damage" + "13%" for minions) are one number on the trade site, 48%: searched apart,
+    # "at least 30" and "at least 8" let much weaker wands in (Behemoth Spire, 2026-12-25)
+    twins = defaultdict(list)
+    for m in mods if it["rarity"] == "Rare" else ():
+        if m["kind"] == "explicit" and m["vals"] and not m.get("fractured") and m["key"] not in in_total and not part_of_skill(m):
+            twins[m["key"]].append(m)
+    twins = {k: x for k, x in twins.items() if len(x) > 1 and len({len(m["vals"]) for m in x}) == 1}
+    for k, x in twins.items():
+        both = dict(x[0], twins=True, vals=[round(sum(c), 2) for c in zip(*(m["vals"] for m in x))])
+        both["ranges"] = [(sum(r[0] for r in c), sum(r[1] for r in c)) if all(c) else None for c in zip(*(m["ranges"] for m in x))]
+        both["value"] = sum(both["vals"]) / len(both["vals"])
+        q = [m["quality"] for m in x if m["quality"] is not None]
+        both["quality"] = round(sum(q) / len(q), 2) if q else None
+        # it matters as much as the better of the two lines: two small accuracy rolls don't make a stat worth searching (Phoenix Siege)
+        top = max(x, key=lambda m: mod_weight(it, k, m["value"]) * tier_factor(m.get("tier")))
+        both["tier"], both["weigh"] = top.get("tier"), top["value"]
+        twins[k] = both
+    done = set()
     for m in mods:
+        if m["key"] in twins and m["kind"] == "explicit" and not m.get("fractured"):
+            if m["key"] in done:
+                continue
+            done.add(m["key"])
+            m = twins[m["key"]]
         if it.get("foulborn") and m.get("foulborn"):
             continue   # required already (see foulborn_keys)
         if it.get("vestigial") and m.get("vestigial"):
@@ -1559,12 +1600,17 @@ def key_stats(it, mods, role):
         v = sum(vals) / len(vals) if vals else None
         if v is not None and m["kind"] == "explicit" and m["group"] not in skill_groups and skill_extra.get(m["key"]):
             v += skill_extra[m["key"]]   # compared as the site's sum (see skill_extra)
-        wt = mod_weight(it, m["key"], v)
+        wt = mod_weight(it, m["key"], m.get("weigh", v))
         low_tier = ""
         if it["rarity"] == "Rare" and m["kind"] == "explicit" and m.get("tier"):
             full, wt = wt, round(wt * tier_factor(m["tier"]), 2)
             if full >= 3 > wt:
                 low_tier = " (low tier %d)" % m["tier"]
+        old = next((r for r in m["ranges"] if r), None)
+        if it["rarity"] == "Rare" and old and old[0] == old[1] and v is not None and 0 < v < old[0]:
+            # "10(20)%": an old roll under what the mod always gives today is worth that much less (Dread Bulwark, 2026-12-25: a 1c
+            # shield was priced "at least 5c" from shields with twice its bonus)
+            wt = round(wt * v / old[0], 2)
         if it["rarity"] == "Rare" and m["kind"] == "explicit" and SKILL_MOD.search(m["key"].lower()):
             # a rolled mod that grants / triggers a skill or curses on hit (Shaper, Elder... items) is what the item is bought for:
             # never dropped before resistances (Skull Turn: Assassin's Mark on hit was left out, 5c next to rings listed for 3 divine)
@@ -1622,7 +1668,7 @@ def key_stats(it, mods, role):
             elif kl.startswith("added small passive skills also grant"):
                 wt = min(wt, 0.75)   # two of them missing = ~12% worse: a jewel with the same notables stays a close match
         summed = m["kind"] == "explicit" and m["group"] not in skill_groups and skill_extra.get(m["key"]) and v is not None
-        entry = {"label": (fill(m["key"], [round(v)]) + " (both lines)" if summed else fill(m["key"], m["vals"])) + (low_tier if wt < 3 and not every else ""),
+        entry = {"label": (fill(m["key"], [round(v)]) + " (both lines)" if summed else fill(m["key"], m["vals"]) + (" (both lines)" if m.get("twins") else "")) + (low_tier if wt < 3 and not every else ""),
                  "ids": ids, "value": v, "quality": None if summed else m["quality"],
                  # a rare's implicit that comes with its base (not corruption / altar / synthesis): see min_only
                  "base_imp": it["rarity"] == "Rare" and m["kind"] == "implicit" and not m["special"] and not it.get("synthesised"),
@@ -2096,6 +2142,10 @@ def listing_vector(it, li, role, mine):
     for k in mine:
         if k[0] == "weapon" and k not in vec and li["ext"].get(k[1]):
             vec[k] = {"v": li["ext"][k[1]], "w": mine[k]["w"], "top": False, "key": True}
+    every_gem = vec.get(("total", "gems:all"))
+    for k in mine if every_gem else ():
+        if k[0] == "total" and k[1].startswith("gems:") and k not in vec:   # +1 to all gems is +1 to my fire gems as well
+            vec[k] = dict(every_gem, w=mine[k]["w"])
     return vec
 
 
@@ -4041,6 +4091,7 @@ def upper_first(s):
     return s if s.startswith("poe.ninja") else s[:1].upper() + s[1:]
 
 
+WIDE_RANGE = 10   # a price range whose top is more than this many times its bottom shows only the bottom
 NONE_CHEAPER = ("-", "none as good listed cheaper", "", True)   # (your call, 2026-12-25)
 
 
@@ -4084,8 +4135,11 @@ def build_content(out, rate, text=""):
         return c
     c["main"], mine = fmt_price(out["suggested_chaos"], rate), out["suggested_chaos"]
     if out.get("range_chaos"):   # a key stat was left out: floor (items without it) - roof (items as good or better on everything)
-        c["main"] = "%s - %s" % tuple(short_price(x, rate) for x in out["range_chaos"])
-        mine = out["range_chaos"][0]
+        mine, top = out["range_chaos"]
+        if top > WIDE_RANGE * mine:   # "2c - 1 div" says nothing (Carrion Noose, your call 2026-12-25): the dear one is still in the rows
+            c["main"] = "at least " + fmt_price(mine, rate)
+        else:
+            c["main"] = "%s - %s" % (short_price(mine, rate), short_price(top, rate))
     elif out.get("at_least"):   # only weaker items listed: a floor, nothing as good or better to set the top
         c["main"] = "at least " + c["main"]
     total = out.get("total", 0)
