@@ -20,7 +20,7 @@ Each part below is the code of one former file. THIS file is the one to edit: th
 """
 import os, subprocess, sys, types
 
-VERSION = "1.0.67"
+VERSION = "1.0.68"
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 _PARTS = {}
@@ -43,6 +43,7 @@ BASE = "https://www.pathofexile.com"
 UA = "poe-price-checker/1.0 (personal use)"
 LOCAL_RE = re.compile(r"Claw|Dagger|Sword|Axe|Mace|Sceptre|Stave|Staff|Bow|Wand|Shield|Gloves|Boots|Helmet|Body Armour", re.I)
 _stats, _last = {}, [0.0]
+_twins = {}     # (text with every number as "#", type) -> the site's texts it could be (see load_stats)
 _choices = {}   # (full text, type) -> ["stat id|choice number"] for stats whose value is picked from a list (see load_stats)
 # rares are searched by item category (stats only), not by exact base type
 CATEGORY = {"Boots": "armour.boots", "Helmets": "armour.helmet", "Gloves": "armour.gloves", "Body Armours": "armour.chest",
@@ -360,6 +361,11 @@ def load_stats():
         if re.search(r"\d", t):
             alias.setdefault((re.sub(r"\d+(?:\.\d+)?", "#", t), ty), []).append(
                 dict(d, mask=[tok == "#" for tok in re.findall(r"#|\d+(?:\.\d+)?", t)]))
+    # two stats that differ only in a fixed number ("... Onslaught for 4 seconds on Kill" / "for 10 seconds"): see keep_numbers
+    for (t, ty), d in list(_stats.items()):
+        k = (re.sub(r"\d+(?:\.\d+)?", "#", t), ty)
+        if len(alias.get(k, ())) > 1 and k not in _stats and re.search(r"\d", t):
+            _twins.setdefault(k, []).append(t)
     for k, ds in alias.items():
         if k not in _stats and len(ds) == 1:  # skip ambiguous ones (two different stats with the same '#' text)
             _stats[k] = ds[0]
@@ -1038,6 +1044,22 @@ VAL = re.compile(r"(%s)(?:\((%s)(?:-(%s))?\))?" % (NUM, NUM, NUM))
 INFLUENCE = re.compile(r"^(Searing Exarch|Eater of Worlds|Shaper|Elder|Crusader|Hunter|Redeemer|Warlord|Synthesised|Fractured) Item$")   # a label, not a mod
 
 
+def keep_numbers(mods):
+    """"10% chance to gain Onslaught for 4 seconds on Kill": the site has it for 4 and for 10 seconds, so with every number as "#" it
+    could be either, and was never searched (review, 2026-12-25). The fixed number on the line says which."""
+    for m in mods:
+        for t in base._twins.get((m["key"].lower(), m["kind"]), ()):
+            tk = re.findall(r"#|\d+(?:\.\d+)?", t)
+            if len(tk) == len(m["vals"]) and all(x == "#" or float(x) == v for x, v in zip(tk, m["vals"])):
+                keep, it = [x == "#" for x in tk], iter(tk)
+                m["key"] = re.sub("#", lambda _: next(it), m["key"])
+                m["vals"] = [v for v, k in zip(m["vals"], keep) if k]
+                m["ranges"] = [r for r, k in zip(m["ranges"], keep) if k]
+                m["value"] = sum(m["vals"]) / len(m["vals"]) if m["vals"] else None
+                break
+    return mods
+
+
 def parse_mods(text):
     """Every mod line with its kind, tier, affix, values and their roll ranges (advanced copy). Plain copies: no ranges / tiers."""
     mods, kind, tier, affix, special, adv, head_frac = [], None, None, None, False, False, False
@@ -1074,7 +1096,7 @@ def parse_mods(text):
         # "Name: value" lines are item properties - except an enchant ("Added Small Passive Skills grant: 12% increased Fire Damage")
         # ...and a cluster jewel's rolled "Added Small Passive Skills also grant: +18 to Evasion" (Dusk Stone: skipped, so listings
         # that have the same lines counted as better than mine)
-        if k is None or (": " in l and k != "enchant" and not l.startswith("Added Small Passive Skills also grant")) or l in ("Corrupted", "Mirrored", "Unidentified") or l.startswith(("Item Class", "Rarity", "Note")) or INFLUENCE.match(l):
+        if k is None or (": " in l and k != "enchant" and not l.startswith(("Added Small Passive Skills also grant", "Left ring slot: ", "Right ring slot: "))) or l in ("Corrupted", "Mirrored", "Unidentified") or l.startswith(("Item Class", "Rarity", "Note")) or INFLUENCE.match(l):
             continue
         l = re.sub(r"\s+— Unscalable Value$", "", l)
         text_line = l
@@ -1099,7 +1121,7 @@ def parse_mods(text):
                      "group": group, "line": text_line, "fractured": frac, "foulborn": foul, "vestigial": vest,
                      "affix": affix, "special": special and k == "implicit", "value": sum(vals) / len(vals) if vals else None,
                      "quality": round(sum(q) / len(q), 2) if q else None})
-    return mods
+    return keep_numbers(mods)
 
 
 def other_wording(k):
@@ -1109,6 +1131,7 @@ def other_wording(k):
     out = []
     for f, sign in ((lambda s: s.replace("metres", "metre"), 1), (lambda s: re.sub(r"\bhave #% to", "have +#% to", s), 1),
                     (lambda s: re.sub(r"\bnearby enemies$", "nearby enemy", s), 1),   # "target 2 additional nearby Enemies"
+                    (lambda s: re.sub(r"\b(have|cost) #(?= .*mana)", r"\1 +#", s), 1),   # "Skills have -7 to Total Mana Cost", "Cost -7 Mana"
                     (lambda s: re.sub(r"^-?# (?=.*(damage taken from|total mana cost of skills))", "+# ", s), 1),   # "-30 Physical Damage taken..."
                     (lambda s: s if ONE_MORE.match(s) else re.sub(r"\ban additional (\w+)", r"# additional \1s", s), -1),
                     (lambda s: re.sub(r"\balways\b", "have #% chance to", s), 100),
@@ -1125,6 +1148,11 @@ def stat_ids(it, key, kind, reworded=False):
     k = key.lower()
     s = base._stats
     d = (s.get((k, "explicit")) or s.get((k, kind))) if kind == "crafted" else (s.get((k, kind)) or (None if kind == "implicit" else s.get((k, "explicit"))))
+    if not d and it["rarity"] == "Unique" and not reworded:
+        # "-4% to all maximum Elemental Resistances" (Melding of the Flesh) is "+#% to ..." on the site (review, 2026-12-25)
+        for k2 in ("+" + k if k.startswith("#") else k, k.replace("have # to", "have +# to")):
+            if k2 != k and stat_ids(it, k2, kind, True)[0]:
+                return stat_ids(it, k2, kind, True)
     if d and d.get("mask") and not any(d["mask"]) and it["rarity"] != "Unique":
         # "within 1.8 metres" was asked for as the site's fixed "within 1.5 metres"; it also has "within # metre"
         d = s.get((k.replace("# metres", "# metre"), kind)) or d
@@ -1590,7 +1618,7 @@ GOOD_LESS = re.compile(r"% (reduced|less) .*(\btaken\b|\bon you\b|mana cost|cost
 
 # ...and rolled lines where MORE is worse: "100% increased Charges per use", "50% increased Physical Damage taken", "Removes 12% of Life"
 BAD_MORE = re.compile(r"^(?!.*(\breduced\b|\bless\b|enem(y|ies)|taken (recouped|as|from)\b))"
-                      r"(.*increased .*\b(charges (used|per use)|damage taken)\b|.*strength requirement|removes #% of .*life|.*damage taken on minion death)", re.I)
+                      r"(.*increased .*\b(charges (used|per use)|damage taken)\b|.*strength requirement|removes #% of .*life)", re.I)
 FLASK_LINE = re.compile(r"^(lasts|recovers|consumes|currently has) #", re.I)   # a flask's properties, not its mods
 
 
@@ -1777,7 +1805,7 @@ def key_stats(it, mods, role):
                     m = dict(m, key=k2, vals=[1.0], ranges=[None], quality=None)
                     break
         flip = False
-        if not ids and (every and "% reduced " in m["key"] or it["rarity"] == "Unique" and GOOD_LESS.search(m["key"])):
+        if not ids and ("% reduced " in m["key"] and (every or it["rarity"] == "Rare" and m["key"].lower().endswith(" on you")) or it["rarity"] == "Unique" and GOOD_LESS.search(m["key"])):
             # "33% reduced Bleed Duration on you": the site only has "#% increased", with -33 on such a jewel
             ids, mask, sign = presence_ids(it, m["key"], m["kind"]), None, 1
             flip = bool(ids)
@@ -1879,7 +1907,7 @@ def key_stats(it, mods, role):
                  "minor": every and wt < 3, "flip": flip,
                  "bad": bool(it["rarity"] == "Unique" and v is not None and v > 0 and BAD_MORE.search(m["key"])),
                  # "applying -17% to Cold Resistance" on enemies: the lower, the better
-                 "low": bool(v is not None and v < 0 and re.search(r"exposure|\benem(y|ies)\b.*resistance|damage taken from|mana cost of skills", m["key"].lower())),
+                 "low": bool(v is not None and v < 0 and re.search(r"exposure|\benem(y|ies)\b.*resistance|damage taken from|total mana cost|skills cost #", m["key"].lower())),
                  "extra_imp": it["rarity"] == "Unique" and m["kind"] == "implicit" and bool(m["special"] or it.get("synthesised")),
                  "drop_first": bool(it["rarity"] == "Unique" and m["kind"] == "implicit" and not m["special"]
                                     and not it.get("synthesised")),
@@ -2209,6 +2237,8 @@ def build(it, keys, mode, widen=1.0, need=None, near=False, also=None):
             lim = {"max": -int(round(e["value"])) + (2 if it["rarity"] == "Unique" and e["value"] >= 5 else 0)}   # -33 or lower (a unique: at most 2 worse, as unique_min)
         if it["rarity"] == "Unique" and e["kind"] in ("mod", "total") and not near and not e.get("flip"):   # near: the usual window (see _check)
             lim = unique_min(p) or lim
+            if p["value"] is not None and p["value"] < 0 and "min" in lim:   # -6% max res: -6 or better, no upper limit
+                lim = {"min": p["value"] - (2 if p["value"] <= -5 else 0)}
             if e.get("bad"):   # at most 2 worse than mine
                 lim = {"max": int(round(e["value"])) + 2}
         if low and lim:
@@ -2317,7 +2347,7 @@ def listing_mods(li):
         vals = [float(mm.group(1)) for mm in VAL.finditer(line)]
         out.append({"key": VAL.sub("#", line).strip(), "kind": kind, "vals": vals, "ranges": [None] * len(vals), "tier": None, "group": n,
                     "line": line, "affix": None, "fractured": frac, "special": False, "value": sum(vals) / len(vals) if vals else None, "quality": None})
-    return out
+    return keep_numbers(out)
 
 
 def listing_it(it, li):
@@ -2517,7 +2547,10 @@ def judge(pool, cheapest=False):
             # from 10c, without its dagger cold from 100c - both ~28% of mine - said "at least 100c")
             wv = lambda g: statistics.median(l["worse"] for l in g)
             same = [g for g in cand if g[0]["chaos"] < lows[0]["chaos"] and wv(g) >= wv(lows) - SAME_LACK]
-            if same:
+            # ...but not when mine is at least as good overall as the dearer one that would set it: then the gap is not from its other
+            # mods, and mine is worth more than it (Corpse Urge, 2026-12-25: 10c from boots without its ailment avoidance, while ones
+            # with it that lack only the life regen start at 70c)
+            if same and lows[0]["ratio"] > 1:
                 lows = min(same, key=lambda g: g[0]["chaos"])
         if cheapest:   # the extra "most important stat alone" search ran (see FLOOR_CHECK): the cheapest of all of them
             lows = sorted(weak, key=lambda l: l["chaos"])[:3]
@@ -3342,9 +3375,10 @@ def _check(text, league, rate, me="", craft=None, six=False, limit=None, main_on
         my_stats = "important stats" if sum(x["w"] for x in mine_vec.values()) >= WEAK_ITEM else "stats"
         if judged.get("floor"):
             floor, hi = price, judged["hi"]
-            if use[0]["ratio"] < 1:
+            if use[0]["ratio"] < 1 or use[0].get("lacks_top"):
                 # mine is better than the one that sets the price: a step above it (your rule, 2026-12-25: Foe Spell was 1c, the
-                # same as a worse staff), but still under a better one that is listed
+                # same as a worse staff), but still under a better one that is listed. Also when it lacks one of my important stats
+                # and has more of others (your rule, 2026-12-25: Pain Grasp was 4c, the same as a ring without its evasion)
                 price = typical = max(floor, min(step_over(floor, rate), step_under(hi["chaos"]) if hi else math.inf))
             source = "at least %s: %s - weaker ones go for %s" % (
                 fmt(price, rate), "only weaker or clearly better ones are listed" if hi else "nothing listed has all your " + my_stats, fmt(floor, rate))
