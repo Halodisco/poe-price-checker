@@ -20,7 +20,7 @@ Each part below is the code of one former file. THIS file is the one to edit: th
 """
 import os, subprocess, sys, types
 
-VERSION = "1.0.66"
+VERSION = "1.0.67"
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 _PARTS = {}
@@ -1103,16 +1103,20 @@ def parse_mods(text):
 
 
 def other_wording(k):
-    """The same mod as the trade site may word it: [(text, does the number mean the same)]. These were "no trade stat", so a chest with
-    an additional Curse was priced like one without it (review, 2026-12-25)."""
+    """The same mod as the trade site may word it: [(text, sign)]. These were "no trade stat", so a chest with an additional Curse was
+    priced like one without it (review, 2026-12-25). sign 1: the number means the same; -1: only asked whether it is there; 100: no
+    number on the item, a chance on the site ("Unnerve Enemies for 4 seconds on Hit" = 100%, not the 25-40% others have)."""
     out = []
-    for f, same in ((lambda s: s.replace("metres", "metre"), True), (lambda s: re.sub(r"\bhave #% to", "have +#% to", s), True),
-                    (lambda s: s if ONE_MORE.match(s) else re.sub(r"\ban additional (\w+)", r"# additional \1s", s), False),
-                    (lambda s: "#% chance to " + s, False)):
-        for x, ok in [(k, True)] + list(out):
+    for f, sign in ((lambda s: s.replace("metres", "metre"), 1), (lambda s: re.sub(r"\bhave #% to", "have +#% to", s), 1),
+                    (lambda s: re.sub(r"\bnearby enemies$", "nearby enemy", s), 1),   # "target 2 additional nearby Enemies"
+                    (lambda s: re.sub(r"^-?# (?=.*(damage taken from|total mana cost of skills))", "+# ", s), 1),   # "-30 Physical Damage taken..."
+                    (lambda s: s if ONE_MORE.match(s) else re.sub(r"\ban additional (\w+)", r"# additional \1s", s), -1),
+                    (lambda s: re.sub(r"\balways\b", "have #% chance to", s), 100),
+                    (lambda s: s if "#%" in s else "#% chance to " + s, 100)):
+        for x, old in [(k, 1)] + list(out):
             y = f(x)
             if y != x and all(y != z for z, _ in out):
-                out.append((y, ok and same))
+                out.append((y, -1 if -1 in (old, sign) else max(old, sign)))
     return out
 
 
@@ -1121,13 +1125,16 @@ def stat_ids(it, key, kind, reworded=False):
     k = key.lower()
     s = base._stats
     d = (s.get((k, "explicit")) or s.get((k, kind))) if kind == "crafted" else (s.get((k, kind)) or (None if kind == "implicit" else s.get((k, "explicit"))))
+    if d and d.get("mask") and not any(d["mask"]) and it["rarity"] != "Unique":
+        # "within 1.8 metres" was asked for as the site's fixed "within 1.5 metres"; it also has "within # metre"
+        d = s.get((k.replace("# metres", "# metre"), kind)) or d
     if not d and k == "+#% chance to block" and kind != "implicit":
         d = s.get(("+#% chance to block (shields)", "explicit"))
     if not d and it["rarity"] != "Unique" and not reworded:
-        for k2, same in other_wording(k):
+        for k2, how in other_wording(k):
             ids, mask, sign = stat_ids(it, k2, kind, True)
             if ids:
-                return ids, mask, sign if same else -1   # (-1: only asked whether it is there)
+                return ids, mask, how if how != 1 else sign
     if not d:
         return [], None, 1
     # an item's own (Local) stats: defences on unique armour pieces, damage / speed / crit / accuracy on any weapon
@@ -1581,8 +1588,18 @@ def whole_lines(it, mods):
 GOOD_LESS = re.compile(r"% (reduced|less) .*(\btaken\b|\bon you\b|mana cost|cost of|charges (used|per use)|attribute requirements)", re.I)
 
 
+# ...and rolled lines where MORE is worse: "100% increased Charges per use", "50% increased Physical Damage taken", "Removes 12% of Life"
+BAD_MORE = re.compile(r"^(?!.*(\breduced\b|\bless\b|enem(y|ies)|taken (recouped|as|from)\b))"
+                      r"(.*increased .*\b(charges (used|per use)|damage taken)\b|.*strength requirement|removes #% of .*life|.*damage taken on minion death)", re.I)
+FLASK_LINE = re.compile(r"^(lasts|recovers|consumes|currently has) #", re.I)   # a flask's properties, not its mods
+
+
+DULL = re.compile(r"attribute requirements|rarity of items|abyssal socket|jewel socket|aspect of", re.I)   # not searched, but no reason to warn
+
+
 def key_stats(it, mods, role):
     """The item's key stats, most valuable first: [{label, ids, value, quality, range, weight, kind}], and what was set aside why."""
+    it["blind"] = False   # a rolled mod the trade site can't be asked for: the box warns
     if it["rarity"] == "Unique":
         mods = whole_lines(it, mods)
     tots, in_total, tot_tier = totals(it, mods)
@@ -1766,12 +1783,18 @@ def key_stats(it, mods, role):
             flip = bool(ids)
         if not ids and m["line"].lower() in it.get("version_lines", ()):
             continue   # searched, as the line that says which version it is
+        if not ids and "Flask" in it["class"] and FLASK_LINE.match(m["key"]):
+            continue
         if not ids:
             ignored.append({"label": m["key"] + " (no trade stat)", "weight": 0})
+            if it["rarity"] == "Rare" and (m.get("affix") and m["kind"] == "explicit" or m["special"]) and not DULL.search(m["key"]):
+                it["blind"] = True
             continue
         vals = [x for x, real in zip(m["vals"], mask) if real] if mask and len(mask) == len(m["vals"]) else m["vals"]
         if sign < 0:
             vals = []
+        elif sign == 100:
+            vals = [100.0]
         v = sum(vals) / len(vals) if vals else None
         if v is not None and m["kind"] == "explicit" and m["group"] not in skill_groups and skill_extra.get(m["key"]):
             v += skill_extra[m["key"]]   # compared as the site's sum (see skill_extra)
@@ -1854,8 +1877,9 @@ def key_stats(it, mods, role):
                  "range": rng, "weight": wt, "kind": "mod", "special": m["special"], "tier": m.get("tier") if m["kind"] == "explicit" else None,
                  # an implicit only some copies of this unique have (corruption, altar, synthesis): see implicit_check
                  "minor": every and wt < 3, "flip": flip,
+                 "bad": bool(it["rarity"] == "Unique" and v is not None and v > 0 and BAD_MORE.search(m["key"])),
                  # "applying -17% to Cold Resistance" on enemies: the lower, the better
-                 "low": bool(v is not None and v < 0 and re.search(r"exposure|\benem(y|ies)\b.*resistance", m["key"].lower())),
+                 "low": bool(v is not None and v < 0 and re.search(r"exposure|\benem(y|ies)\b.*resistance|damage taken from|mana cost of skills", m["key"].lower())),
                  "extra_imp": it["rarity"] == "Unique" and m["kind"] == "implicit" and bool(m["special"] or it.get("synthesised")),
                  "drop_first": bool(it["rarity"] == "Unique" and m["kind"] == "implicit" and not m["special"]
                                     and not it.get("synthesised")),
@@ -2184,7 +2208,9 @@ def build(it, keys, mode, widen=1.0, need=None, near=False, also=None):
         if e.get("flip") and e["value"]:
             lim = {"max": -int(round(e["value"])) + (2 if it["rarity"] == "Unique" and e["value"] >= 5 else 0)}   # -33 or lower (a unique: at most 2 worse, as unique_min)
         if it["rarity"] == "Unique" and e["kind"] in ("mod", "total") and not near and not e.get("flip"):   # near: the usual window (see _check)
-            lim = unique_min(e) or lim
+            lim = unique_min(p) or lim
+            if e.get("bad"):   # at most 2 worse than mine
+                lim = {"max": int(round(e["value"])) + 2}
         if low and lim:
             lim = {{"min": "max", "max": "min"}[k]: -v for k, v in lim.items()}
         if e["kind"] == "enchant":   # a cluster jewel's size / type: exactly mine in every search
@@ -2855,6 +2881,9 @@ def jewel_check(out, main, rate):
 
 def _check(text, league, rate, me="", craft=None, six=False, limit=None, main_only=False):
     """Price an item. For craft advice: craft = a BENCH mod text to price it with, six = as a 6-link, limit = at most this many searches."""
+    # the game marks a line that is picked from a list: "+3 to Level of all Shield of Light(...) Gems". The site's text has no "(...)",
+    # so the gem that decides a Replica Dragonfang's Flight was never searched (review, 2026-12-25)
+    text = re.sub(r"\((?:\.\.\.|\u2026)\)", "", text)
     if re.search(r"^Rarity:\s*Gem\s*$", text, re.M):
         return dict(base.gem_check(text, league, rate), _text=text)
     if re.search(r"^Rarity:\s*(Divination Card|Currency)\s*$", text, re.M) or re.search(r"^Item Class:\s*(Divination Cards|Stackable Currency|Map Fragments)", text, re.M):
@@ -3483,6 +3512,8 @@ def _check(text, league, rate, me="", craft=None, six=False, limit=None, main_on
         out["confidence"] = "Medium"
     if role:
         notes.append("priced as a%s %s item" % ("n" if role == "attack" else "", role))
+    if it.get("blind"):
+        notes.append("a mod on this item could not be searched: it may be worth more")
     out["low_conf"] = low
     out["notes"] = "; ".join(notes)
     lone = None if judged else lone_cheapest([l for l in good + close + cl if "worse" in l and l["worse"] <= CAP_WORSE and not l.get("lacks_top")])
@@ -4415,7 +4446,7 @@ def build_content(out, rate, text=""):
     # notes, without the everyday "priced as an attack / spell / minion item" and the gem's "poe.ninja variant", said next to the
     # price. The log keeps them for testing (your call, 2026-12-11)
     notes = [n for n in (out.get("notes") or "").split("; ") if n and not n.startswith(("priced as a", "poe.ninja variant"))]
-    loud = [n for n in notes if n.startswith(("your league could not", "today's divine rate"))]   # the price itself may be wrong
+    loud = [n for n in notes if n.startswith(("your league could not", "today's divine rate", "a mod on this item could not"))]   # the price itself may be wrong
     if loud:
         c["warn"] = "; ".join(upper_first(n) for n in loud)
     c["notes"] = upper_first("; ".join(n for n in notes if n not in loud))
