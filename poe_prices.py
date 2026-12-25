@@ -19,7 +19,7 @@ Each part below is the code of one former file. THIS file is the one to edit: th
 """
 import os, subprocess, sys, types
 
-VERSION = "1.0.53"
+VERSION = "1.0.54"
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 _PARTS = {}
@@ -1196,8 +1196,12 @@ def mod_weight(it, key, value):
     k = key.lower()
     if base.is_filler(key, value, it["class"]):
         return 0
+    if is_jewel(it) and "reservation efficiency" in k:
+        return 3.2   # "mana" in its text made it count as a small mana roll (Brood Heart, 2026-12-24)
     if is_jewel(it) and JEWEL_NICHE.search(k):
         return 1
+    if it["class"] in ("Amulets", "Helmets", "Body Armours") and "reservation efficiency of skills" in k:
+        return 7   # room for another aura: a mod these are bought for. "mana" in its text made it count as a small mana roll (2026-12-24)
     for rx, w in MOD_W:
         if rx.search(k):
             return w
@@ -1328,6 +1332,10 @@ def key_stats(it, mods, role):
     tots, in_total, tot_tier = totals(it, mods)
     w = WEAPON_W if it["class"] in WEAPON_CLASSES else WEIGHTS.get(it["class"], _DEF)
     keys, ignored, dead, floors = [], [], [], []
+    # an ordinary / abyss jewel: EVERY stat is searched (your rule, 2026-12-24). The ones worth little ("minor") only join the search:
+    # the comparison weighs them as before, and they are the first left out when too few jewels match
+    every, attrs = is_jewel(it), set()
+    multi_attr = any(re.search(r"to all attributes$|to (strength|dexterity) and ", m["key"].lower()) for m in mods)
     for name, v in tots.items():
         if name.startswith("gems:"):
             wt = 9
@@ -1337,9 +1345,12 @@ def key_stats(it, mods, role):
             wt = w.get(name, {"str": 2, "dex": 2, "int": 2}.get(name, 3))
             label = "%s %g" % (TOTAL_LABEL[name], v)
             ids = [TOTAL_IDS[name]]
-        if role and off_type(role, TOTAL_LABEL.get(name, name)):
+        off = bool(role and off_type(role, TOTAL_LABEL.get(name, name)))
+        if off and not every:
             dead.append(label)
             continue
+        if off:
+            wt = min(wt, 1)
         if name == "life" and v < 30:
             wt = 0
         if name in ("str", "dex", "int") and v is not None and not it["class"] in WEAPON_CLASSES:
@@ -1348,14 +1359,23 @@ def key_stats(it, mods, role):
             wt = round(wt * min(1.0, v / ATTR_FULL), 2)
         if it["rarity"] == "Rare" and tot_tier.get(name):   # the best tier among the rolled mods behind this total
             full, wt = wt, round(wt * tier_factor(tot_tier[name]), 2)
-            if full >= 3 > wt:
+            if full >= 3 > wt and not every:
                 label += " (low tier %d)" % tot_tier[name]
         if name in ("str", "dex", "int") and (v or 0) >= base.HIGH_ATTR and it["rarity"] == "Rare" and not is_jewel(it):
             # a high single attribute (+59 Dex / +46 Int) is searched, at the lowest key weight so it's the first left out if nothing
             # matches (Bramble Grasp, 2026-12-19: both were ignored at weight 2; Awakened PoE Trade searched them)
             wt = max(wt, 3)
-        (keys if wt >= 3 else ignored).append({"label": label, "ids": ids, "value": v, "quality": None, "range": None, "weight": wt, "kind": "total",
-                                               "name": name})
+        # "+12 to all Attributes" is three totals of 12: searched once, or leaving out that one mod would take three steps
+        again = every and wt < 3 and name in ("str", "dex", "int") and v in attrs and multi_attr
+        if name == "life" and v < 30 and not any("maximum life" in m["key"].lower() for m in mods if m["key"] in in_total):
+            again = True   # only the life that strength gives: no mod of its own
+        if every and name == "str" and tots.get("dex") == v == tots.get("int"):
+            label = "all attributes %g" % v
+        if name in ("str", "dex", "int"):
+            attrs.add(v)
+        (keys if wt >= 3 or (every and not again) else ignored).append({
+            "label": label, "ids": ids, "value": v, "quality": None, "range": None, "weight": wt, "kind": "total", "name": name,
+            "minor": every and wt < 3})
     required = cluster_enchants(it, mods, ignored) + foulborn_keys(it, mods, ignored) + vestigial_keys(it, mods, ignored)
     if it["class"] == "Amulets" and it["rarity"] == "Rare":
         # the anoint ("Allocates Whispers of Doom") can be worth several divines: only amulets with the SAME anoint compare. The
@@ -1434,7 +1454,8 @@ def key_stats(it, mods, role):
         if it["rarity"] == "Rare" and m["kind"] in ("explicit", "crafted") and (
                 (it["class"] in WEAPON_CLASSES and IN_DPS.search(m["key"].lower())) or (it["class"] in ARMOUR and base.LOCAL_DEF.match(m["key"].lower()))):
             continue  # already counted in the weapon's DPS / the item's armour, evasion, energy shield
-        if role and off_type(role, m["key"]):
+        off = bool(role and off_type(role, m["key"]))
+        if off and not every:
             dead.append(m["key"])
             continue
         if (role in ("spell", "minion") and it["class"] in WEAPON_CLASSES and m["kind"] in ("explicit", "crafted")
@@ -1454,6 +1475,11 @@ def key_stats(it, mods, role):
                 if ids:
                     m = dict(m, key=k2, vals=[1.0], ranges=[None], quality=None)
                     break
+        flip = False
+        if not ids and every and "% reduced " in m["key"]:
+            # "33% reduced Bleed Duration on you": the site only has "#% increased", with -33 on such a jewel
+            ids, mask, sign = presence_ids(it, m["key"], m["kind"]), None, 1
+            flip = bool(ids)
         if not ids:
             ignored.append({"label": m["key"] + " (no trade stat)", "weight": 0})
             continue
@@ -1479,6 +1505,8 @@ def key_stats(it, mods, role):
             wt = max(wt, 8)
         elif it["rarity"] == "Rare" and m["kind"] == "implicit" and not m["special"] and not it.get("synthesised"):
             wt *= 0.5  # a base's own implicit comes with the base (Carrion Needle's 45% crit): it rarely makes one item worth more
+        if off or flip:
+            wt = min(wt, 1)   # a jewel's stat for another kind of build / a small "on you" line: searched, but worth little
         rng = next((r for r in m["ranges"] if r), None)
         if it["class"] in WEAPON_CLASSES and m["key"].lower() == "adds # to # chaos damage":
             wt = 9  # chaos damage is not in physical / elemental DPS: it defines a chaos weapon (Pandemonium Song), never dropped first
@@ -1525,12 +1553,13 @@ def key_stats(it, mods, role):
             elif kl.startswith("added small passive skills also grant"):
                 wt = min(wt, 0.75)   # two of them missing = ~12% worse: a jewel with the same notables stays a close match
         summed = m["kind"] == "explicit" and m["group"] not in skill_groups and skill_extra.get(m["key"]) and v is not None
-        entry = {"label": (fill(m["key"], [round(v)]) + " (both lines)" if summed else fill(m["key"], m["vals"])) + (low_tier if wt < 3 else ""),
+        entry = {"label": (fill(m["key"], [round(v)]) + " (both lines)" if summed else fill(m["key"], m["vals"])) + (low_tier if wt < 3 and not every else ""),
                  "ids": ids, "value": v, "quality": None if summed else m["quality"],
                  # a rare's implicit that comes with its base (not corruption / altar / synthesis): see min_only
                  "base_imp": it["rarity"] == "Rare" and m["kind"] == "implicit" and not m["special"] and not it.get("synthesised"),
                  "range": rng, "weight": wt, "kind": "mod", "special": m["special"], "tier": m.get("tier") if m["kind"] == "explicit" else None,
                  # an implicit only some copies of this unique have (corruption, altar, synthesis): see implicit_check
+                 "minor": every and wt < 3, "flip": flip,
                  "extra_imp": it["rarity"] == "Unique" and m["kind"] == "implicit" and bool(m["special"] or it.get("synthesised")),
                  "drop_first": bool(it["rarity"] == "Unique" and m["kind"] == "implicit" and not m["special"]
                                     and not it.get("synthesised") and not os.environ.get("UNIQUE_DROP_OLD")),
@@ -1542,7 +1571,7 @@ def key_stats(it, mods, role):
                  # your important stats" (Rapture Creed, 2026-12-18: a 1c jewel priced "at least 95c" from jewels with other mods)
                  "top": bool(it["rarity"] == "Rare" and m["kind"] == "explicit" and m.get("tier") and m["tier"] <= 2 and wt >= 3
                              and rng and rng[0] != rng[1] and not is_jewel(it))}
-        (keys if wt >= 3 else ignored).append(entry)
+        (keys if wt >= 3 or every else ignored).append(entry)
     # weapon DPS only matters to attack builds: a minion or spell wand / sceptre isn't bought for it (Storm Scratch, a minion wand:
     # "physical DPS 88" was a key that is never dropped, so only minion wands with similar physical damage were compared)
     # a unique weapon whose damage / speed ROLLS are already searched: its DPS is the same thing counted again (review, 2026-12-11:
@@ -1604,7 +1633,7 @@ def key_stats(it, mods, role):
     # uniques: all their rolls; rares: RARE_KEYS
     # rares: up to RARE_KEYS (eighth review, 2026-12-11: with 4, the stat that mattered was often the one cut - Cataclysm Road's
     # T1 life regen). Searched as "at least ~85% of mine", then "any one / two missing", so more stats no longer means no results.
-    limit = 6 if it["rarity"] == "Unique" else RARE_KEYS
+    limit = 6 if it["rarity"] == "Unique" else 99 if every else RARE_KEYS
     # a fractured key is never cut by the limit (a low roll scored below DPS / life and was left out, so items with OTHER fractured
     # mods compared): it is kept first, and takes one of the slots, so a search doesn't get stricter than before
     frac_k = [k for k in keys if k.get("fractured")]
@@ -1623,6 +1652,9 @@ def key_stats(it, mods, role):
     extra = [e for e in extra if e not in top]
     keys = required + frac_k + keys[:limit] + top + floors   # a cluster jewel's size / type always come first and are never left out
     ignored += [dict(e, label=e["label"] + " (less important)") for e in extra]
+    if it.get("main_only"):   # see jewel_check
+        ignored += [k for k in keys if k.get("minor")]
+        keys = [k for k in keys if not k.get("minor")]
     return keys, ignored, dead
 
 
@@ -1841,6 +1873,8 @@ def build(it, keys, mode, widen=1.0, need=None, near=False, also=None):
         lim = ceiling_min(e) if mode == "ceiling" else min_only(e) if mode == "min" else window(e, widen, it["rarity"] == "Unique")
         if mode != "ceiling" and is_jewel(it) and e["kind"] in ("mod", "total"):
             lim = jewel_min(e) or lim
+        if e.get("flip") and e["value"]:
+            lim = {"max": -int(round(e["value"]))}   # -33 or lower
         if it["rarity"] == "Unique" and e["kind"] in ("mod", "total") and not near:   # near: the usual window (see _check)
             lim = unique_min(e) or lim
         if e["kind"] == "enchant":   # a cluster jewel's size / type: exactly mine in every search
@@ -1968,7 +2002,7 @@ def stat_vector(it, mods, role):
         else:
             continue   # a cluster jewel's size / type: every search already asks for exactly mine
         old = vec.get(k)
-        is_key = any(e is x for x in keys)
+        is_key = any(e is x for x in keys) and not e.get("minor")
         vec[k] = {"v": (old["v"] or 0) + (v or 0) if old else v, "w": max(old["w"], e["weight"]) if old else e["weight"],
                   "top": bool(e.get("top")) or bool(old and old.get("top")), "key": is_key or bool(old and old.get("key"))}
     return vec
@@ -2409,7 +2443,23 @@ def _advise(out, league, rate, me="", budget=MAX_CRAFT_SEARCHES, should_stop=Non
     return adv
 
 
-def _check(text, league, rate, me="", craft=None, six=False, limit=None):
+JEWEL_CHECK = 5   # chaos: a jewel priced this high from every stat is checked against its main stats alone
+
+
+def jewel_check(out, main, rate):
+    """A jewel priced from the few with ALL its stats, small ones too (they ask what they like: Pandemonium Hope, 2026-12-24, 30c from
+    10 jewels with the same strength and dexterity, while its one real stat starts at 1c). main = the same check with only the stats
+    that matter searched: when that is much cheaper, a buyer takes one of those, so that is the price."""
+    a, b = out.get("suggested_chaos"), main.get("suggested_chaos")
+    if not a or not b or b * 1.5 > a:
+        return out
+    main["notes"] = "; ".join(x for x in ("jewels with every one of your stats ask %s, but ones with the same main stats start at %s" % (
+        fmt(a, rate), fmt(b, rate)), main.get("notes")) if x)
+    main["searches"] = list(out.get("searches") or []) + [("main stats only, " + s[0],) + tuple(s[1:]) for s in main.get("searches") or []]
+    return main
+
+
+def _check(text, league, rate, me="", craft=None, six=False, limit=None, main_only=False):
     """Price an item. For craft advice: craft = a BENCH mod text to price it with, six = as a 6-link, limit = at most this many searches."""
     if re.search(r"^Rarity:\s*Gem\s*$", text, re.M):
         return dict(base.gem_check(text, league, rate), _text=text)
@@ -2420,6 +2470,7 @@ def _check(text, league, rate, me="", craft=None, six=False, limit=None):
     load_stats()
     it = base.parse_item(text)          # name, base, class, defences (at 20% quality), weapon DPS, links, corruption
     base.at_20_quality(it)
+    it["main_only"] = main_only
     mods = parse_mods(text)
     role = build_type(it, mods)
     if six:
@@ -3110,6 +3161,16 @@ def _check(text, league, rate, me="", craft=None, six=False, limit=None):
     out = base.add_ninja(out, it, league, rate)
     if unique and limit is None:
         out = implicit_check(out, it, used_keys, lambda q: run(q, league, mine, rate, fetch=10), rate)
+    if it["rarity"] == "Rare" and it["class"] in ("Amulets", "Helmets", "Body Armours") and limit is None and not craft:
+        out = reservation_check(out, it, keys, lambda q: run(q, league, mine, rate, fetch=10), rate)
+    if is_jewel(it) and limit is None and not main_only and any(k.get("minor") for k in keys) and (out.get("suggested_chaos") or 0) >= JEWEL_CHECK:
+        if any(not k.get("minor") for k in keys):
+            try:
+                out = jewel_check(out, _check(text, league, rate, me, craft, six, main_only=True), rate)
+            except Exception:
+                out["confidence"] = "Low"   # the limit is close, or the site failed: the price as it was
+        else:
+            out["confidence"] = "Low"   # only small stats: a handful of asking prices for a jewel few people look for
     return ninja_check(out, rate)
 
 
@@ -3128,10 +3189,32 @@ def implicit_check(out, it, keys, search, rate):
     rolls = [k for k in keys if not any(k is x for x in imp)]
     if not imp or not any(not k.get("must") for k in rolls) or not far_from_ninja(out):
         return out
+    return price_apart(out, it, ((rolls, "your rolls, any implicit"), (imp + [k for k in rolls if k.get("must")], "your implicit, any rolls")), "like",
+                       ("your rolls, another implicit", "your implicit, other rolls"), "your rolls and your implicit priced apart, then added",
+                       "copies with both ask %s, but the same rolls start at %s and the same implicit at %s", search, rate)
+
+
+def reservation_check(out, it, keys, search, rate):
+    """An amulet / helmet / body armour with reservation efficiency: few have it with all the other stats too, and those ask what they
+    like (2026-12-24: a helmet listed at 15c came out 95c, a chest listed at 20c came out 3.75 divine). So the same two prices
+    apart: the item without that mod, and the mod with the item's best other stat."""
+    res = [k for k in keys if "reservation efficiency" in k["label"].lower() and k["kind"] == "mod"]
+    rest = [k for k in keys if not any(k is x for x in res)]
+    best = next((k for k in rest if k.get("name") == "life"), None) or next((k for k in rest if k["kind"] in ("mod", "total")), None)
+    if not res or not best or any(k.get("fractured") for k in res) or (out.get("suggested_chaos") or 0) < JEWEL_CHECK:
+        return out
+    fixed = [k for k in rest if k is not best and (k.get("must") or k.get("fractured") or k["kind"] == "defence_floor")]
+    return price_apart(out, it, ((rest, "without the reservation efficiency"), (res + [best] + fixed, "reservation efficiency + " + best["label"])), "min",
+                       ("no reservation efficiency", "reservation efficiency, other stats"), "with and without the reservation efficiency priced apart, then added",
+                       "items with every one of your stats ask %s, but without the reservation efficiency they start at %s, and ones with it at %s", search, rate)
+
+
+def price_apart(out, it, parts, mode, tags, source, why, search, rate):
+    """The price as the sum of two parts searched apart, when neither part is worth about the price on its own; else `out` as it was."""
     groups = []
-    for ks, label in ((rolls, "your rolls, any implicit"), (imp + [k for k in rolls if k.get("must")], "your implicit, any rolls")):
+    for ks, label in parts:
         try:
-            total, ls, sid = search(build(it, ks, "like"))
+            total, ls, sid = search(build(it, ks, mode))
         except Exception:
             return out   # the limit is close, or the site failed: the price as it was, with the usual warning
         if len(ls) < 3:
@@ -3147,7 +3230,7 @@ def implicit_check(out, it, keys, search, rate):
         for k in ("used", "match", "cap", "more_mods", "why"):
             l.pop(k, None)
     seen, extra = {l["id"] for l in out["listings"]}, []
-    for (mid, ls, sid, label), note in zip(groups, ("your rolls, another implicit", "your implicit, other rolls")):
+    for (mid, ls, sid, label), note in zip(groups, tags):
         for l in ls[:3]:
             if l["id"] not in seen:
                 seen.add(l["id"])
@@ -3155,12 +3238,13 @@ def implicit_check(out, it, keys, search, rate):
     out["listings"] = sorted(extra + out["listings"], key=lambda l: l["chaos"])
     out["suggested_chaos"] = out["fair_chaos"] = new
     out.pop("range_chaos", None)
+    out.pop("at_least", None)
     out["confidence"], out["low_conf"] = "Medium", ""
-    out["source"] = "your rolls and your implicit priced apart, then added"
+    out["source"] = source
     out["link"] = out["link"].rsplit("/", 1)[0] + "/" + groups[0][2]
     out["level"] += "; " + "; ".join(g[3] for g in groups)
     out["searches"] = out["searches"] + [(g[3], 0) for g in groups]
-    out["notes"] = "; ".join(x for x in ("copies with both ask %s, but the same rolls start at %s and the same implicit at %s" % (
+    out["notes"] = "; ".join(x for x in (why % (
         fmt(was, rate), fmt(groups[0][0], rate), fmt(groups[1][0], rate)), out.get("notes")) if x)
     return out
 
