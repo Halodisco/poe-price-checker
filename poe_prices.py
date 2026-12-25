@@ -20,7 +20,7 @@ Each part below is the code of one former file. THIS file is the one to edit: th
 """
 import os, subprocess, sys, types
 
-VERSION = "1.0.61"
+VERSION = "1.0.62"
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 _PARTS = {}
@@ -240,11 +240,16 @@ def _call(method, path, body=None):
             wait, gap = gap - (time.time() - _last[0]), 0.4   # (a retry has waited already)
             if wait > 0:
                 time.sleep(wait)
-            w = _rl_wait(kind)
-            if w > MAX_RL_WAIT:
-                raise RuntimeError("Trade site limit almost reached - wait about %d seconds, then try again" % math.ceil(w))
-            if w > 0:
+            waited = 0
+            while True:   # looked at again after each wait: the craft advisor's own process may have searched meanwhile
+                w = _rl_wait(kind)
+                if w <= 0:
+                    break
+                w += os.getpid() % 10 * 0.05   # (two programs waiting for the same moment don't wake together)
+                if waited + w > MAX_RL_WAIT + 0.5:
+                    raise RuntimeError("Trade site limit almost reached - wait about %d seconds, then try again" % math.ceil(w))
                 time.sleep(w)
+                waited += w
             _last[0] = sent = time.time()
             # written down when it is SENT, not when it is answered: another request must count it while it is still under way
             _rl.setdefault(kind, {"rules": [], "times": []})["times"].append(sent)
@@ -913,7 +918,7 @@ Use:  py -I poe_prices.py engine price item.txt      price an item copied with C
       py -I poe_prices.py engine track 8             re-run up to 8 watched searches, record disappeared listings
       py -I poe_prices.py engine eval                score the engine's past prices against disappeared listings
 """
-import contextlib, copy, json, math, os, re, statistics, sys, time, urllib.parse, urllib.request
+import hashlib, contextlib, copy, json, math, os, re, statistics, sys, time, urllib.parse, urllib.request
 from collections import defaultdict
 from datetime import datetime, timezone
 
@@ -1546,7 +1551,10 @@ def key_stats(it, mods, role):
         if it.get("vestigial") and m.get("vestigial"):
             continue   # required already (see vestigial_keys)
         if part_of_skill(m):
-            ignored.append({"label": fill(m["key"], m["vals"]) + " (part of the skill / support mod)", "weight": 0})
+            sid, smask, _s = stat_ids(it, m["key"], m["kind"])
+            sv = masked(m, smask)
+            ignored.append({"label": fill(m["key"], m["vals"]) + " (part of the skill / support mod)", "weight": 0,
+                            "left_id": sid[0] if sid else None, "left_v": sum(sv) / len(sv) if sv else None})
             continue
         frac, fids = False, None
         if it["rarity"] == "Rare" and m.get("fractured") and it.get("frac_ids"):
@@ -1645,6 +1653,9 @@ def key_stats(it, mods, role):
                 good = (mod_weight(it, m["key"], v) >= 3 and not PLAIN_SYNTH.match(m["key"].lower())
                         and not (R_MINION.search(m["key"].lower()) and role != "minion"))
                 wt = max(wt, 8) if good else 1
+            elif any(r and r[0] == r[1] and x != r[0] for x, r in zip(m["vals"], m["ranges"])) and rng[0] == rng[1]:
+                ignored.append({"label": fill(m["key"], m["vals"]) + " (old roll)", "weight": 0})   # "+12(20)% Chance to Block"
+                continue
             elif not rng or rng[0] == rng[1]:
                 continue  # a fixed line: every copy of this unique has it, nothing to compare
             else:
@@ -2114,7 +2125,13 @@ def listing_it(it, li):
 def stat_vector(it, mods, role):
     """Every stat of an item that carries weight -> {stat: {"v": value, "w": weight}} (the key stats AND the ones set aside)."""
     keys, ignored, _ = key_stats(it, mods, role)
-    vec = {}
+    vec, left = {}, {}
+    for e in ignored:   # stats of no weight: listing_vector takes them off a listing's too
+        i = e.get("left_id") or (e["ids"][0] if e.get("ids") and e.get("kind") == "mod" and not e.get("weight") else None)
+        if i:
+            k = i.split("stat_")[-1]
+            left[k] = left.get(k, 0) + abs((e["left_v"] if "left_id" in e else e["value"]) or 0)
+    it["left_out"] = left
     for e in keys + [x for x in ignored if x.get("weight", 0) > 0 and x.get("kind")]:
         if e.get("dup_total"):
             continue   # a fractured roll that is also inside a total key: compared once, in the total (every search requires it anyway)
@@ -2140,6 +2157,15 @@ def listing_vector(it, li, role, mine):
     leaves out the smaller one when the other is over twice as high, so a sceptre with 102 physical AND 220 elemental DPS was "missing"
     my 97 physical (Hypnotic Grinder, 2026-12-25)."""
     vec = stat_vector(listing_it(it, li), listing_mods(li), role)
+    # a stat my item has too, but at no weight (the second line of a socketed-support mod, two small accuracy rolls), counts on a listing
+    # only for what it has MORE of it: an exact copy of Spirit Claw was "22% better", so 20c gloves were priced 15c (2026-12-25)
+    for k in [k for k in vec if k not in mine and k[0] == "mod" and k[1] in it.get("left_out", {})]:
+        v = abs(vec[k]["v"] or 0)
+        more = 1 - it["left_out"][k[1]] / v if v else 0
+        if more <= CLOSE_TOL:
+            del vec[k]
+        else:
+            vec[k]["w"] = round(vec[k]["w"] * more, 2)
     for k in mine:
         if k[0] == "weapon" and k not in vec and li["ext"].get(k[1]):
             vec[k] = {"v": li["ext"][k[1]], "w": mine[k]["w"], "top": False, "key": True}
@@ -2322,7 +2348,7 @@ _searches = {}     # same item again, or the craft advisor after a price check, 
 
 def run(q, league, me, rate, fetch=10, enough=None):
     """One search + fetch of the cheapest. -> (total, [listing], search id). Remembered for SEARCH_TTL seconds."""
-    key = json.dumps([q, league, sorted(me), fetch, enough], sort_keys=True)
+    key = hashlib.sha1(json.dumps([q, league, sorted(me), fetch, enough], sort_keys=True).encode()).hexdigest()   # (the file holds no account name)
     _searches_load()
     hit = _searches.get(key)
     if hit and time.time() - hit[0] < SEARCH_TTL:
@@ -4671,6 +4697,10 @@ class App:
             self.root.after(40, self.poll_clipboard, deadline)
         else:
             self.busy = False
+            if "--------" in text:   # an item, but not in English
+                self.clip_back()
+                self.show_text("English game only", "This item is not in English. The price checker only reads the English version of the game.")
+                return
             if not text:   # (something newly copied meanwhile stays)
                 self.clip_back()
             self.show_text("Nothing copied", "Hover the mouse over an item first. If this keeps happening, check that the game is the active window.")
