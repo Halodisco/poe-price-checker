@@ -20,7 +20,7 @@ Each part below is the code of one former file. THIS file is the one to edit: th
 """
 import os, subprocess, sys, types
 
-VERSION = "1.0.62"
+VERSION = "1.0.63"
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 _PARTS = {}
@@ -712,6 +712,8 @@ def gem_check(text, league, rate):
     lines = [l.strip() for l in text.splitlines() if l.strip()]
     i = next(n for n, l in enumerate(lines) if l.startswith("Rarity:"))
     name = lines[i + 1]
+    # a Vaal gem has the NORMAL gem's name on top ("Grace") and its own ("Vaal Grace") further down, alone between two dashed lines
+    name = next((x[0] for x in ([l.strip() for l in s.splitlines() if l.strip()] for s in text.split("--------")[1:]) if len(x) == 1 and x[0].startswith("Vaal ")), name)
     lvl_m = next((re.match(r"Level:\s*(\d+)", l) for l in lines if re.match(r"Level:\s*\d+", l)), None)   # the gem's level comes before its requirements
     lvl = int(lvl_m.group(1)) if lvl_m else 1
     q_m = next((re.match(r"Quality:\s*\+?(\d+)%", l) for l in lines if l.startswith("Quality:")), None)
@@ -2128,8 +2130,8 @@ def stat_vector(it, mods, role):
     vec, left = {}, {}
     for e in ignored:   # stats of no weight: listing_vector takes them off a listing's too
         i = e.get("left_id") or (e["ids"][0] if e.get("ids") and e.get("kind") == "mod" and not e.get("weight") else None)
-        if i:
-            k = i.split("stat_")[-1]
+        if i or (e.get("kind") == "total" and not e.get("weight")):   # (total life under 30)
+            k = ("mod", i.split("stat_")[-1]) if i else ("total", e["name"])
             left[k] = left.get(k, 0) + abs((e["left_v"] if "left_id" in e else e["value"]) or 0)
     it["left_out"] = left
     for e in keys + [x for x in ignored if x.get("weight", 0) > 0 and x.get("kind")]:
@@ -2156,16 +2158,20 @@ def listing_vector(it, li, role, mine):
     """A listing's stats, to compare with mine. Its physical and elemental DPS are always the site's real numbers when mine count: key_stats
     leaves out the smaller one when the other is over twice as high, so a sceptre with 102 physical AND 220 elemental DPS was "missing"
     my 97 physical (Hypnotic Grinder, 2026-12-25)."""
-    vec = stat_vector(listing_it(it, li), listing_mods(li), role)
+    it2 = listing_it(it, li)
+    vec = stat_vector(it2, listing_mods(li), role)
     # a stat my item has too, but at no weight (the second line of a socketed-support mod, two small accuracy rolls), counts on a listing
     # only for what it has MORE of it: an exact copy of Spirit Claw was "22% better", so 20c gloves were priced 15c (2026-12-25)
-    for k in [k for k in vec if k not in mine and k[0] == "mod" and k[1] in it.get("left_out", {})]:
+    for k in [k for k in vec if k not in mine and k in it.get("left_out", {})]:
         v = abs(vec[k]["v"] or 0)
-        more = 1 - it["left_out"][k[1]] / v if v else 0
+        more = 1 - it["left_out"][k] / v if v else 0
         if more <= CLOSE_TOL:
             del vec[k]
         else:
             vec[k]["w"] = round(vec[k]["w"] * more, 2)
+    for k, v in it2["left_out"].items():   # the other way round: 29 life next to my 31 is a little less life, not none
+        if v and k in mine and k not in vec and (mine[k]["v"] or 0) > 0:
+            vec[k] = {"v": v, "w": mine[k]["w"], "top": False, "key": True}
     for k in mine:
         if k[0] == "weapon" and k not in vec and li["ext"].get(k[1]):
             vec[k] = {"v": li["ext"][k[1]], "w": mine[k]["w"], "top": False, "key": True}
@@ -2584,6 +2590,10 @@ def _advise(out, league, rate, me="", budget=MAX_CRAFT_SEARCHES, should_stop=Non
         o = _check(out["_text"], league, rate, me, limit=min(2, left), **k)
         adv["searches"] += len(o["searches"])
         p = o.get("suggested_chaos") if o.get("_sure") else None   # only from listings as good as (or close to) the crafted item
+        if p is not None and out.get("_plain"):
+            # my own price was changed by a second look (jewel_check, reservation_check...) that a craft's price doesn't get: the gain is
+            # measured from the price before it (review, 2026-12-25: an amulet at 6c "sold for 100c with Life", and for 100c without it)
+            p = max(base_price, base_price + p - out["_plain"])
         return {"price": p, "n": o.get("_n", 0) if p is not None else 0, "total": o["total"], "link": o["link"]}
 
     fixed = it.get("corrupted") or it.get("mirrored")
@@ -2642,7 +2652,7 @@ def _check(text, league, rate, me="", craft=None, six=False, limit=None, main_on
     """Price an item. For craft advice: craft = a BENCH mod text to price it with, six = as a 6-link, limit = at most this many searches."""
     if re.search(r"^Rarity:\s*Gem\s*$", text, re.M):
         return dict(base.gem_check(text, league, rate), _text=text)
-    if re.search(r"^Rarity:\s*(Divination Card|Currency)\s*$", text, re.M) or re.search(r"^Item Class:\s*(Divination Cards|Stackable Currency)", text, re.M):
+    if re.search(r"^Rarity:\s*(Divination Card|Currency)\s*$", text, re.M) or re.search(r"^Item Class:\s*(Divination Cards|Stackable Currency|Map Fragments)", text, re.M):
         return exchange_price(text, league, rate)
     if re.search(r"^Item Class:\s*Viscera\s*$", text, re.M):
         return viscera_check(text, league, rate, me)
@@ -3234,6 +3244,7 @@ def _check(text, league, rate, me="", craft=None, six=False, limit=None, main_on
     lone = None if judged else lone_cheapest([l for l in good + close + cl if "worse" in l and l["worse"] <= CAP_WORSE and not l.get("lacks_top")])
     priced = out["suggested_chaos"]
     out = base.add_ninja(out, it, league, rate)
+    plain = out.get("suggested_chaos")   # before the checks below, which the craft advisor's own prices don't get (see _advise)
     if unique and limit is None:
         out = implicit_check(out, it, used_keys, lambda q: run(q, league, mine, rate, fetch=10), rate)
     if it["rarity"] == "Rare" and it["class"] in ("Amulets", "Helmets", "Body Armours") and limit is None and not craft:
@@ -3252,6 +3263,8 @@ def _check(text, league, rate, me="", craft=None, six=False, limit=None, main_on
             out = jewel_check(out, _check(text, league, rate, me, craft, six, main_only=True), rate)
         except Exception:
             out["confidence"] = "Low"   # the limit is close, or the site failed: the price as it was
+    if plain and limit is None and not main_only and out.get("suggested_chaos") not in (None, plain):
+        out["_plain"] = plain
     if lone and priced and priced < lone[1] and out.get("suggested_chaos") == priced:   # (another price = one of the checks above replaced it)
         out["confidence"] = "Low" if lone[1] >= LONE_LOW * lone[0] or out.get("confidence") == "Low" else "Medium"
         # on the box's gold line, no longer in the small grey notes (your call, 2026-12-25)
