@@ -20,7 +20,7 @@ Each part below is the code of one former file. THIS file is the one to edit: th
 """
 import os, subprocess, sys, types
 
-VERSION = "1.0.64"
+VERSION = "1.0.65"
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 _PARTS = {}
@@ -258,11 +258,20 @@ def _call(method, path, body=None):
         try:
             with urllib.request.urlopen(req, timeout=20) as r:
                 _rl_update(kind, r.headers, sent)
-                return json.load(r)
+                try:
+                    d = json.load(r)
+                except ValueError:
+                    raise RuntimeError("The trade site sent no usable answer (maintenance?) - try again in a few minutes")
+                if isinstance(d, dict) and d.get("error") and "result" not in d:
+                    raise RuntimeError("The trade site answered: %s" % ((d["error"] or {}).get("message") if isinstance(d["error"], dict) else d["error"]))
+                return d
         except urllib.error.HTTPError as e:
             _rl_update(kind, e.headers or {}, sent)
             if e.code == 429:
-                wait_s = int((e.headers or {}).get("Retry-After", "5")) + 1
+                try:
+                    wait_s = int((e.headers or {}).get("Retry-After", "5")) + 1
+                except ValueError:   # a date instead of seconds
+                    wait_s = 61
                 if wait_s > 20:  # don't hang the page: tell the user instead
                     raise RuntimeError("Trade site rate limit hit - wait about %d seconds, then try again" % wait_s)
                 time.sleep(wait_s)
@@ -526,6 +535,12 @@ def to_chaos(price, rate):
 # ---- poe.ninja (a separate site: does not use GGG's trade search limits). Gems are priced from it; uniques show its price as a
 # reference and fall back to it when the trade search finds no close copy (your choice, 2026-11-08)
 NINJA_URL = "https://poe.ninja/poe1/api/economy/stash/current/item/overview?league=%s&type=%s"
+def ninja_slug(league):
+    """The league in poe.ninja's page addresses: "Covens" covens, "Hardcore Covens" covenshc."""
+    l = league.lower()
+    return urllib.parse.quote((l[9:] + "hc" if l.startswith("hardcore ") and l != "hardcore ruthless" else l).replace(" ", ""))
+
+
 NINJA_PAGE = "https://poe.ninja/poe1/economy/%s/%s?name=%s"
 NINJA_UNIQUE_TYPES = ("UniqueArmour", "UniqueWeapon", "UniqueAccessory", "UniqueJewel", "UniqueFlask")
 NINJA_MIN_COUNT = 5   # fewer data points than this are 'low confidence' on poe.ninja itself (e.g. a 1500 div Scales of Justice)
@@ -666,13 +681,13 @@ def add_ninja(out, it, league, rate):
     out["ninja_chaos"] = c
     note = "poe.ninja: %s for this %s with any rolls (%d listed)" % (("%g div" % round(c / rate, 2)) if c >= rate else "%gc" % round(c),
                                                                       "Foulborn version" if it.get("foulborn") else "version" if nl.get("_versions") else "unique", nl.get("listingCount") or 0)
-    if out.get("suggested_chaos") is None:
+    if out.get("suggested_chaos") is None and not it.get("any_copy"):   # (Impossible Escape: 10c for any, 23 divine for the best)
         out["suggested_chaos"] = out["fair_chaos"] = tidy(c, rate)
         out["confidence"], out["low_conf"] = "Low", "no close copy on trade: poe.ninja's price for any rolls"
         out["source"] = "poe.ninja price (any rolls)"
         page = {"UniqueArmour": "unique-armours", "UniqueWeapon": "unique-weapons", "UniqueAccessory": "unique-accessories",
                 "UniqueJewel": "unique-jewels", "UniqueFlask": "unique-flasks"}[nl["_type"]]
-        out["link"] = NINJA_PAGE % (urllib.parse.quote(league.lower().replace(" ", "")), page, urllib.parse.quote(it["name"]))
+        out["link"] = NINJA_PAGE % (ninja_slug(league), page, urllib.parse.quote(it["name"]))
     out["notes"] = "; ".join(x for x in (out.get("notes"), note) if x)
     return out
 
@@ -739,7 +754,7 @@ def gem_check(text, league, rate):
             break
     desc = "level %d, %d%% quality%s" % (lvl, q, ", corrupted" if corrupted else "")
     out = {"name": name, "base": "Gem: " + desc, "listings": [], "unmatched": [], "ignored": [], "dead": [], "left_out": [],
-           "link": NINJA_PAGE % (urllib.parse.quote(league.lower().replace(" ", "")), "skill-gems", urllib.parse.quote(name)),
+           "link": NINJA_PAGE % (ninja_slug(league), "skill-gems", urllib.parse.quote(name)),
            "summary": "poe.ninja, same gem: " + desc, "level": "poe.ninja gem price", "total": 0}
     if not pick:
         out["level"] += ": not tracked for " + desc
@@ -778,6 +793,10 @@ class LeagueUnsure(RuntimeError):
     """Your characters could not be read just now. leagues = the ones that exist, main = the likeliest."""
 
 
+UNREAD = "a guess: your characters could not be read (private profile, or a wrong account name in the settings?)"
+PRIVATE = "a guess: your last character is in a league without a public trade site"
+
+
 def detect_league(accounts):
     """Which league to price in: (league, why). Raises LeagueUnsure instead of guessing 3. when the character page did not answer.
     1. the character you last played (if the site flags one), 2. the newest trade league you have a character in,
@@ -807,6 +826,10 @@ def detect_league(accounts):
         err = LeagueUnsure("your characters could not be read: %s" % down)
         err.leagues, err.main = tl, main
         raise err
+    if (accounts or "").strip(" ,") and (not chars or (last and "ssf" not in str(last.get("league")).lower())):
+        # a private profile, a mistyped name or a private league: the box says so (review, 2026-12-25: a Hardcore player with a
+        # private profile got softcore prices without a word)
+        return main, UNREAD if not chars else PRIVATE
     return main, "current main trade league"
 
 
@@ -1067,6 +1090,12 @@ def parse_mods(text):
         q = [min(1.0, max(0.0, (v - lo) / (hi - lo))) for v, r in zip(vals, rngs) if r for lo, hi in [r] if hi != lo]
         if not adv:
             group += 1  # plain copy: no mod headers, so every line counts as its own mod
+        if adv and mods and mods[-1]["group"] == group and mods[-1]["kind"] == k and mods[-1]["key"].endswith(" while"):
+            # one sentence over two lines, and one stat on the site ("... taken as Lightning Damage while / affected by Purity of Lightning")
+            p = mods[-1]
+            p["key"], p["line"] = p["key"] + "\n" + VAL.sub("#", l).strip(), p["line"] + "\n" + text_line
+            p["vals"], p["ranges"] = p["vals"] + vals, p["ranges"] + rngs
+            continue
         mods.append({"key": VAL.sub("#", l).strip(), "kind": k, "vals": vals, "ranges": rngs, "tier": tier if k != "implicit" else None,
                      "group": group, "line": text_line, "fractured": frac, "foulborn": foul, "vestigial": vest,
                      "affix": affix, "special": special and k == "implicit", "value": sum(vals) / len(vals) if vals else None,
@@ -1380,14 +1409,14 @@ ONE = {"has # abyssal socket": "Has # Abyssal Sockets", "adds # small passive sk
 VARIES = {"Forbidden Flame": r"allocates ", "Forbidden Flesh": r"allocates ", "Thread of Hope": r"only affects passives in ",
           "Impossible Escape": r"passives?( skills)? in radius of ", "Megalomaniac": r"# added passive skill is ",
           "Replica Dragonfang's Flight": r"\+# to level of all .* gems$", "Skin of the Lords": r"(?!sockets cannot)[^#]+$",
-          "Sublime Vision": r"[^#]+$", "Aul's Uprising": r".*reservation", "Split Personality": r"\+# to ",
+          "Sublime Vision": r"[^#]+$|.* while ", "Aul's Uprising": r".*reservation", "Split Personality": r"\+# to ",
           "The Balance of Terror": r".*if you've cast ", "The Light of Meaning": r"passive skills in radius also grant "}
 
 
 def trade_id(i, lim=None):
-    """A search filter for one trade id; "id|number" is one choice of a list and is asked for as its option."""
-    sid, _, n = i.partition("|")
-    return {"id": sid, "value": {"option": int(n) if n.isdigit() else n}} if n else {"id": i, "value": lim} if lim else {"id": i}
+    """A search filter for one trade id. "id|number" is one choice of a list and is asked for by that whole id: as {"option": number}
+    the site found it for some (Forbidden Flame) and nothing for others (The Dark Monarch: 0 of 331, tried live 2026-12-25)."""
+    return {"id": i, "value": lim} if lim and "|" not in i else {"id": i}
 
 
 def version_rest(it, mods, league):
@@ -1395,6 +1424,7 @@ def version_rest(it, mods, league):
     required in every search -> it["version_rest"]. They are fixed lines, and were skipped as "every copy has it": a 926c Bubonic
     Trail with 2 abyssal sockets was compared with the 2c ones with 1 (2026-12-21)."""
     it["version_rest"], it["version_loose"], it["version_lines"] = [], [], set()
+    it["version_some"], it["version_need"] = [], None   # lines only some copies have; how many of them a search asks for (None = all)
     if it["rarity"] != "Unique":
         return
     base.ninja_warm(league)
@@ -1402,7 +1432,55 @@ def version_rest(it, mods, league):
                if l.get("name") == it["name"] and l.get("baseType") == it["base"] and not l.get("links")]
     tells = [base.line_pattern(x) for lines in (base.version_lines(entries) if len(entries) > 1 else []) for x in lines]
     varies, found_own = VARIES.get(it["name"]), False
+    it["any_copy"] = bool(varies) or it["name"] == "Watcher's Eye"   # poe.ninja's one price is for any of its versions (see add_ninja)
+    # poe.ninja marks the lines not every copy has ("optional": Militant Faith's devotion lines, a Circle's Herald): one without a
+    # roll was skipped as "every copy has it" (review, 2026-12-25). Rolled ones are key stats already.
+    some, own_groups = [], set()
+    for l in entries if not it.get("foulborn") else ():   # (a Foulborn copy's other lines are all required: foulborn_rest)
+        for x in l.get("explicitModifiers") or []:
+            if x.get("optional"):
+                some.append([base.line_pattern(y) for y in re.sub(r"\bwhile\n", "while ", x.get("text") or "").split("\n") if y.strip()])
+    lines_of = defaultdict(list)
     for m in mods:
+        if m["kind"] == "explicit" and not m.get("foulborn"):
+            lines_of[m["group"]].append(m)
+    for g, ms in lines_of.items():
+        texts = [base.plain_line(m["line"].replace("\n", " ")) for m in ms]
+        if any(len(p) == len(texts) and all(a.match(b) for a, b in zip(p, texts)) for p in some):
+            if any(r and r[0] != r[1] for m in ms for r in m["ranges"]):
+                found_own = True   # rolled: searched with its roll
+            else:
+                own_groups.add(g)
+    done = set()
+    if it["name"] != "Watcher's Eye":   # (its aura mods are all key stats: see key_stats)
+        for g in sorted(own_groups):
+            ms = lines_of[g]
+            if any(VERSION_NUM.match(m["key"].lower()) or any(p.match(base.plain_line(m["line"])) for p in tells) for m in ms):
+                continue   # (says which of poe.ninja's versions it is: below)
+            if varies and any(re.match(r"passives?( skills)? in radius of ", m["key"].lower()) for m in ms):
+                continue   # (Impossible Escape: below)
+            ids = presence_ids(it, "\n".join(m["key"] for m in ms), "explicit")
+            whole = "\n".join(m["line"] for m in ms).lower()
+            ids = [i for i in base._choices.get((whole, "explicit"), [])] or ids
+            for m in ms if not ids else ():
+                ids = ids or [i for i in base._choices.get((m["line"].lower(), "explicit"), [])] or presence_ids(it, m["key"], "explicit")
+            one = None if ids or len(ms) > 1 else ONE_MORE.match(ms[0]["key"])
+            for plural in ("s", "") if one else ():   # "an additional Target": the site has "# additional Targets"
+                ids = ids or presence_ids(it, "%s# additional %s%s%s" % (one.group(1), one.group(2), plural, one.group(3)), "explicit")
+            if not ids:
+                continue   # shown as "no trade stat" (see key_stats)
+            done.add(g)
+            found_own = True
+            v = {}
+            if len(ms) == 1 and len(ms[0]["vals"]) == 1 and ms[0]["vals"][0] > 0 and stat_ids(it, ms[0]["key"], "explicit")[2] > 0 and ids == stat_ids(it, ms[0]["key"], "explicit")[0]:
+                v = {"value": {"min": ms[0]["vals"][0]}}
+            f = [dict(trade_id(i), **({} if "|" in i else v)) for i in ids]
+            one_line = varies and it["name"] != "Megalomaniac"
+            (it["version_rest"] if one_line else it["version_some"]).append(f)
+            it["version_lines"] |= {m["line"].lower() for m in ms}
+    for m in mods:
+        if m["group"] in done:
+            continue
         if m["kind"] != "explicit" or m.get("foulborn"):
             continue
         num = bool(VERSION_NUM.match(m["key"].lower()))
@@ -1419,7 +1497,7 @@ def version_rest(it, mods, league):
             it["version_loose"].append(m["line"])
             continue
         v = {"value": {"min": m["vals"][0], "max": m["vals"][0]}} if num and m["vals"] else {}
-        it["version_rest"].append([dict(trade_id(i), **v) for i in ids])
+        (it["version_some"] if it["name"] == "Megalomaniac" else it["version_rest"]).append([dict(trade_id(i), **v) for i in ids])
         it["version_lines"] |= {m["line"].lower()} | ({"without being connected to your tree", "passage"} if own and radius else set())
     if varies and not found_own:
         it["version_loose"].append("the line that makes this copy different")
@@ -1677,9 +1755,10 @@ def key_stats(it, mods, role):
         if it["class"] in WEAPON_CLASSES and m["key"].lower() == "adds # to # chaos damage":
             wt = 9  # chaos damage is not in physical / elemental DPS: it defines a chaos weapon (Pandemonium Song), never dropped first
         watcher = it["rarity"] == "Unique" and it.get("name") == "Watcher's Eye" and m["kind"] == "explicit"
-        if watcher and "while affected by" in m["key"].lower():
+        if watcher and not re.match(r"#% increased maximum (life|energy shield|mana)$", m["key"].lower()):
             # a Watcher's Eye is bought for its aura mods, each random, even a fixed "+1% max res while affected by Purity of
             # Elements" (2026-12-20: that one was skipped as "every copy has it", priced 10c as any Discipline eye)
+            # (all but the three every eye has: Pride's say "while using Pride" and were left out without a word, 2026-12-25)
             wt = 10
         elif watcher:
             continue   # its % life / ES / mana: every eye has them, nobody pays for the roll
@@ -2085,6 +2164,11 @@ def build(it, keys, mode, widen=1.0, need=None, near=False, also=None):
         q["stats"] = [{"type": "count", "value": {"min": max(1, need - held)}, "filters": [f for g in q["stats"] for f in g["filters"]]}]
     must += [[{"id": i} for i in ids] for ids in it.get("foulborn_rest") or []]   # the same Foulborn version (see foulborn_keys)
     must += it.get("version_rest") or []   # the same version of a unique that has several
+    some, want = it.get("version_some") or [], it.get("version_need")
+    if want is None:
+        must += some   # its lines that only some copies have
+    elif want and some:
+        q["stats"].append({"type": "count", "value": {"min": want}, "filters": [x for f in some for x in f]})
     if it["class"] == "Rings" and it["rarity"] == "Rare" and not any("use other Rings" in x for x in it.get("mod_lines") or []):
         # a ring that rules out a second one is another thing: cheap, with double the stats (your call, 2026-12-25)
         q["stats"].append({"type": "not", "filters": [{"id": NO_OTHER_RINGS}]})
@@ -2139,7 +2223,7 @@ def listing_item(item):
             text = re.sub(r"\[([^\[\]|]*)\|([^\[\]]*)\]", r"\2", text)
             text = re.sub(r"\[([^\[\]|]*)\]", r"\1", text)
             # third item: a fractured line, so it is compared with my fractured mod the same way (as its own key)
-            lines += [(x.strip(), k, field == "fracturedMods") for x in text.split("\n") if x.strip()]
+            lines += [(x.strip(), k, field == "fracturedMods") for x in re.sub(r"\bwhile\n(?=affected )", "while\v", text).split("\n") if x.strip()]
     ext = item.get("extended") or {}
     return {"lines": lines, "ext": {k: ext[k] for k in ("pdps", "edps", "ar", "ev", "es") if ext.get(k)}}
 
@@ -2149,6 +2233,7 @@ def listing_mods(li):
     out = []
     for n, row in enumerate(li["lines"]):
         line, kind, frac = (tuple(row) + (False,))[:3]   # older cached listings: (line, kind) only
+        line = line.replace("\v", "\n")   # one sentence over two lines, as parse_mods keeps it
         vals = [float(mm.group(1)) for mm in VAL.finditer(line)]
         out.append({"key": VAL.sub("#", line).strip(), "kind": kind, "vals": vals, "ranges": [None] * len(vals), "tier": None, "group": n,
                     "line": line, "affix": None, "fractured": frac, "special": False, "value": sum(vals) / len(vals) if vals else None, "quality": None})
@@ -2442,7 +2527,9 @@ def _run(q, league, me, rate, fetch=10, enough=None):
     for i, path in enumerate(paths):
         if enough and len(out) >= enough:
             break  # the first 10 were all usable: the next 10 (dearer ones) are not needed - fetches are limited to 50 per 300 s
-        for r in (pages[i] if pages else base.call("GET", path))["result"]:
+        for r in (pages[i] if pages else base.call("GET", path)).get("result") or []:
+            if not r:
+                continue   # taken down since the search
             lst = r.get("listing") or {}
             if not lst.get("price") or lst.get("account", {}).get("name", "").lower() in me:
                 continue
@@ -2668,7 +2755,7 @@ def _advise(out, league, rate, me="", budget=MAX_CRAFT_SEARCHES, should_stop=Non
                 break
             cost = craft_cost({b[5][1]: b[5][0]}, league, rate)
             adv["crafts"].append(dict(r, label=b[1], side=b[2], cost=cost, cost_text="%d %s" % b[5],
-                                      net=r["price"] - base_price - (cost or 0) if r["price"] is not None else None))
+                                      net=r["price"] - base_price - cost if r["price"] is not None and cost is not None else None))
         adv["crafts"].sort(key=lambda c: (c["net"] is None, -(c["net"] or 0)))
     return adv
 
@@ -2697,6 +2784,10 @@ def _check(text, league, rate, me="", craft=None, six=False, limit=None, main_on
         return exchange_price(text, league, rate)
     if re.search(r"^Item Class:\s*Viscera\s*$", text, re.M):
         return viscera_check(text, league, rate, me)
+    kind = re.match(r"\s*Item Class: *(Maps|Contracts|Blueprints|Expedition Logbooks?|Misc Map Items)\s*$", text.split("\n")[0])
+    if kind and not re.search(r"^Rarity:\s*Unique\s*$", text, re.M):
+        # what they are bought for (faction, wings, tier, a citadel) isn't searched: they were priced by their monster mods
+        raise ValueError("%s are not supported: check this one on the trade site." % kind.group(1))
     if re.search(r"^Unidentified\s*$", text, re.M):
         raise ValueError("This item is unidentified. Identify it first, then check it again.")
     load_stats()
@@ -2808,17 +2899,33 @@ def _check(text, league, rate, me="", craft=None, six=False, limit=None, main_on
         seed = next((k for k in keys if k["kind"] == "mod" and k["ids"][0].startswith("explicit.pseudo_timeless_jewel")), None)
         if seed:
             steps = [(1.0, keys), (1.0, [dict(k, value=None, label="any seed") if k is seed else k for k in keys])]
-        found, trail, partial, mod_keys = [], [], {}, []
+        some = len(it.get("version_some") or [])
+        needs = {}
+        if seed and some:
+            steps, needs = steps + [(1.0, steps[1][1])], {2: some - 1}
+        elif some:
+            # nobody lists the same lines with rolls like mine: first the same lines with ANY rolls (they are what it is bought for:
+            # a Dark Monarch with my line but lower rolls says more than one without it - review, 2026-12-25), then one line fewer,
+            # then two (one line: a copy without it)
+            fixed = [k for k in keys if k.get("must")]
+            steps = [(1.0, keys), (2.0, keys), (2.0, fixed), (2.0, fixed), (2.0, fixed)]
+            needs = {2: some, 3: some - 1, 4: max(some - 2, 0)}
+        found, trail, partial, mod_keys, need_of = [], [], {}, [], {}
         for idx, (widen, ks) in enumerate(steps):
+            if needs.get(idx) is not None and any(f[1] for f in found):
+                break   # someone lists all of its lines
             if seed and idx and found[0][0]:
                 break   # someone lists this very seed
             # at most 3 searches here (+ the ceiling): a unique with 4+ rolls and a corruption implicit could cost 6 (eleventh
             # review, 2026-12-11). Tight found nothing: "wider, same rolls" rarely finds any - go straight to one roll fewer.
             if len(found) >= 3 or full():
                 break
-            if idx == 1 and found[0][0] == 0 and len(steps) > 2:
+            if idx == 1 and found[0][0] == 0 and len(steps) > 2 and not seed:
                 continue
+            it["version_need"] = needs.get(idx) if needs.get(idx) != some else None   # (None: all of them)
             q = build(it, ks, "like", widen)
+            it["version_need"] = None
+            need_of[id(q)] = needs.get(idx)
             if any(f[5] == q for f in found):
                 continue   # "wider" changes nothing when every roll is "at most 2 below mine" (no window): no repeat search
             total, listings, sid = run(q, league, mine, rate, fetch=20, enough=10)
@@ -2859,8 +2966,16 @@ def _check(text, league, rate, me="", craft=None, six=False, limit=None, main_on
                  if it.get("vestigial_missing") else
                  "another version of this unique may be among these: the trade site can't search \"%s\"" % "; ".join(it["version_loose"])
                  if it.get("version_loose") and not it.get("version_rest") else "")
+    fewer = None if new_flow else need_of.get(id(like_q))
+    if fewer is not None and like:
+        what = "its %d lines that vary" % some if some > 1 else "the line that varies"
+        foul_note = "nobody lists one with %s: this is the price of copies %s, check it by hand" % (
+            what, "with any %d of them" % fewer if fewer else "without %s" % ("them" if some > 1 else "it"))
+        if fewer == some:
+            foul_note = "nobody lists one with %s and rolls like yours: this is the price of copies with other rolls" % what
     if not new_flow and seed and used_keys is not keys:
-        foul_note = "nobody lists your exact seed: this is the price of any seed, and a good one is worth far more"
+        foul_note = "nobody lists your exact seed: this is the price of any seed%s, and a good one is worth far more" % (
+            "" if fewer is None else " with any %d of its %d other lines" % (fewer, some) if fewer else " without its other line")
     if foul_note:
         notes.append(foul_note)
     # ---- every listing fetched (all the steps + the ceiling) compared with mine on every stat: see "how close is a listing"
@@ -3186,7 +3301,7 @@ def _check(text, league, rate, me="", craft=None, six=False, limit=None, main_on
                 " ".join(state), it["class"].lower())
         elif it.get("vestigial"):
             out["notes"] = foul_note or "no Vestigial copy with the same implicit is listed for instant buyout"
-        elif it.get("version_rest") and not it.get("foulborn"):
+        elif (it.get("version_rest") or it.get("version_some")) and not it.get("foulborn"):
             out["notes"] = "no copy of the same version is listed for instant buyout"
         elif it.get("foulborn"):
             out["notes"] = foul_note or "no copy of the same Foulborn version is listed for instant buyout"
@@ -3417,7 +3532,7 @@ def ninja_check(out, rate):
     if not n or not p or str(out.get("source", "")).startswith("poe.ninja"):
         return out
     it = (out.get("_ctx") or {}).get("it") or {}
-    if it.get("name") in VARIES and it.get("version_rest"):
+    if it.get("version_some") or (it.get("name") in VARIES and it.get("version_rest")):
         return out   # poe.ninja's number is for ANY version of it: far apart is normal (Impossible Escape: 10c, Mind Over Matter 23 divine)
     hi, lo = max(n, p), min(n, p)
     if hi > NINJA_GAP * lo and hi - lo >= GAP_CHAOS:
@@ -3478,7 +3593,7 @@ def exchange_price(text, league, rate):
         worth = round(each * stack, 1) if each * stack >= 0.1 else each * stack
         out.update(suggested_chaos=worth, fair_chaos=worth, source="poe.ninja exchange price",
                    notes="%s each x %d" % (fmt(each, rate) if each >= 10 else "%gc" % round(each, 1 if each >= 1 else 3), stack),
-                   confidence="Medium", low_conf="", link="https://poe.ninja/poe1/economy/%s" % league.lower().replace(" ", ""))
+                   confidence="Medium", low_conf="", link="https://poe.ninja/poe1/economy/%s" % base.ninja_slug(league))
         return out
     out["suggested_chaos"] = None
     return out
@@ -3515,7 +3630,8 @@ def currency_chaos(league):
             if line.get("id") and line.get("primaryValue"):
                 rates[line["id"]] = float(line["primaryValue"])
     except Exception:
-        pass
+        _cur_rates[league] = (time.time() - 1680, rates)   # tried again in 2 minutes
+        return rates
     _cur_rates[league] = (time.time(), rates)
     return rates
 
@@ -4325,7 +4441,9 @@ def build_advice(adv, rate):
     crafts = adv.get("crafts", [])
     for c in crafts:
         if c.get("price") is not None:
-            if worth(c["net"]):
+            if c["net"] is None:
+                notes.append("%s: sells for %s, costs %s (its price could not be read)" % (c["label"], short_price(c["price"], rate), c["cost_text"]))
+            elif worth(c["net"]):
                 row(c["label"], c["side"], c, c["cost_text"] if c["cost"] is None or c["cost"] >= 1 else "under 1c")
             else:
                 small.append(c["label"])
@@ -4451,11 +4569,21 @@ def game_active():
         return False
 
 
+def key_code(key):
+    """Windows' code for the hotkey in the settings: a letter, a number or F1-F12; None for anything else."""
+    k = str(key).strip().upper()
+    f = re.match(r"F([1-9]|1[0-2])$", k)
+    return 0x6F + int(f.group(1)) if f else ord(k) if re.match(r"[A-Z0-9]$", k) else None
+
+
 def hotkey_thread(q, key, only_in_game=True):
     """Ctrl+key -> ("hotkey",) on the queue. A registered hotkey is taken from EVERY program (Ctrl+F in the browser), so it is
     registered only while the game is in front and given back when it isn't: looked at 5 times a second (2026-12-21)."""
     user32, wintypes = win_api()
-    vk = ord(key.upper())
+    vk = key_code(key)
+    if vk is None:
+        q.put(("fatal", "The hotkey \"%s\" can't be used: set \"hotkey\" to one letter, a number or F1-F12 in %s" % (key, CONFIG_PATH)))
+        return
     MOD_CONTROL, MOD_NOREPEAT, WM_HOTKEY = 0x2, 0x4000, 0x312
     held = told = False
     user32.SetTimer(None, 0, 200, None)   # wakes the loop below
@@ -4520,13 +4648,31 @@ def no_activate(window):
 def load_config():
     cfg = dict(DEFAULTS)
     try:
-        with open(CONFIG_PATH, encoding="utf-8") as f:
-            cfg.update(json.load(f))
+        with open(CONFIG_PATH, "rb") as f:
+            raw = f.read()
+        try:
+            raw = raw.decode("utf-8-sig")
+        except UnicodeDecodeError:   # saved as "ANSI"
+            raw = raw.decode("cp1252", "replace")
+        d = json.loads(raw)
+        if not isinstance(d, dict):
+            raise ValueError("it should start with { and end with }")
+        for k in ("chaos_per_divine", "auto_close_seconds", "rate_refresh_minutes"):
+            if k in d and k in DEFAULTS:
+                float(d[k])   # a word there would stop the program: a mistake like any other
+        for k in ("hotkey", "accounts", "league"):
+            if k in d:
+                d[k] = str(d[k] if d[k] is not None else "")
+        cfg.update(d)
     except FileNotFoundError:
-        with open(CONFIG_PATH, "w", encoding="utf-8") as f:
-            json.dump(DEFAULTS, f, indent=2)
+        try:
+            with open(CONFIG_PATH, "w", encoding="utf-8") as f:
+                json.dump(DEFAULTS, f, indent=2)
+        except OSError as e:
+            print("Could not write %s (%s)" % (CONFIG_PATH, e))
     except Exception as e:
-        print("Could not read %s (%s) - using defaults" % (CONFIG_PATH, e))
+        cfg["_problem"] = "The settings file %s has a mistake, so the standard settings are used: %s. Often it is a missing quote or comma." % (
+            os.path.basename(CONFIG_PATH), e)
     return cfg
 
 
@@ -4573,6 +4719,7 @@ class App:
         self.auto_league = str(cfg.get("league", "auto")).strip().lower() == "auto"
         self.league = None if self.auto_league else cfg["league"]  # "auto": found from your characters (see update_league)
         self.league_known = not self.auto_league   # False = not found yet, or only the last one found in an earlier run
+        self.league_guess, self.league_told, self.rate_time, self.rate_old = "", False, time.time(), False
         if os.name == "nt":
             sharp_text()
         self.root = tk.Tk()
@@ -4597,7 +4744,10 @@ class App:
                 threading.Thread(target=self.sales_loop, daemon=True).start()
             if self.KEEP_PRICES and hasattr(self.checker, "warm_prices"):
                 threading.Thread(target=self.prices_loop, daemon=True).start()
-            print("Ready. Hover over an item in game and press Ctrl+%s.  (Ctrl+C here to quit)" % self.cfg["hotkey"].upper())
+            if key_code(self.cfg["hotkey"]):
+                print("Ready. Hover over an item in game and press Ctrl+%s.  (Ctrl+C here to quit)" % self.cfg["hotkey"].upper())
+        if self.cfg.get("_problem"):
+            self.q.put(("fatal", self.cfg["_problem"]))
         self.root.after(50, self.pump)
         try:
             self.root.mainloop()
@@ -4621,8 +4771,14 @@ class App:
                     e, "using %s for now" % self.league if self.league else "no prices until it is found"))
             return False
         self.league_known = True
+        self.league_guess = why[9:] if why.startswith("a guess: ") else ""
         if lg != self.league:
             print("League: %s (%s)" % (lg, why))
+            if self.league and self.rate_known and self.cfg.get("auto_rate"):
+                self.rate_known, self.rate_saved, self.rate_old = False, False, True   # it is the other league's (review, 2026-12-25)
+            saved = self.checker.saved_rate(lg) if self.league and self.cfg.get("auto_rate") else None
+            if saved:
+                self.rate, self.rate_saved = saved, True
             self.league = lg
             return True
         return False
@@ -4631,6 +4787,8 @@ class App:
         """Keep the league (when "auto") and the chaos-per-divine rate up to date (the number in the config is only the fallback)."""
         while True:
             changed = self.update_league()
+            if self.cfg.get("auto_rate") and self.rate_known and time.time() - self.rate_time > 3 * 3600:
+                self.rate_known, self.rate_saved = False, True   # not read for 3 hours: the box says so
             if self.cfg.get("auto_rate") and self.league and (self.league_known or changed or not self.rate_known):
                 self.update_rate()
             time.sleep(max(5, float(self.cfg.get("rate_refresh_minutes", 30))) * 60 if self.league_known else 60)
@@ -4677,7 +4835,7 @@ class App:
             if r and 20 <= r <= 5000:
                 if abs(r - self.rate) >= 0.05:
                     print("Chaos per divine: %s" % r)
-                self.rate, self.rate_known = float(r), True
+                self.rate, self.rate_known, self.rate_time, self.rate_old = float(r), True, time.time(), False
             else:
                 print("Could not read today's divine rate - using %s" % self.rate)
         except Exception as e:
@@ -4745,7 +4903,7 @@ class App:
         self.wait_keys_up(0)
 
     def wait_keys_up(self, tries):  # let go of D before sending the copy command
-        if key_down(ord(self.cfg["hotkey"].upper())) and tries < 15:
+        if key_down(key_code(self.cfg["hotkey"]) or 0) and tries < 15:
             self.root.after(30, self.wait_keys_up, tries + 1)
             return
         send_copy_advanced()
@@ -4800,11 +4958,18 @@ class App:
                 out = self.checker.check(text, self.league, self.rate, self.cfg["accounts"])
                 if not self.rate_known:  # divine-priced listings are converted with this rate: say when it is not today's
                     warn = "today's divine rate could not be read: using %g chaos per divine (%s)" % (
-                        self.rate, "the last rate read" if self.rate_saved else "from the settings - may be far off")
+                        self.rate, "the last rate read" if self.rate_saved else "the last league's - may be far off" if self.rate_old else "from the settings - may be far off")
                     out["notes"] = "; ".join(x for x in (out.get("notes"), warn) if x)
+                say = None
                 if not self.league_known:
-                    out["notes"] = "; ".join(x for x in ("your league could not be checked: these are %s prices" % self.league,
-                                                         out.get("notes")) if x)
+                    say = "your league could not be checked: these are %s prices" % self.league
+                elif self.league_guess:
+                    say = "these are %s prices: %s" % (self.league, self.league_guess)
+                elif self.auto_league and not str(self.cfg.get("accounts") or "").strip(" ,") and not self.league_told:
+                    self.league_told = True   # (once per start)
+                    say = "these are %s prices: for another league, set it in %s" % (self.league, os.path.basename(CONFIG_PATH))
+                if say:
+                    out["notes"] = "; ".join(x for x in (say, out.get("notes")) if x)
                 self.q.put(("result", token, out))
             except Exception as e:
                 self.q.put(("error", token, str(e)))
