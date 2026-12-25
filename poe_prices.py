@@ -12,14 +12,15 @@ Engine commands (testing / sales tracking):
     py -I poe_prices.py engine eval         how close the engine's prices were to what sold
     py -I poe_prices.py engine price item.txt
 Settings: poe_overlay_config.json (Ctrl+D) and poe_craft_config.json (Ctrl+F), next to this file.
-Logs: engine_price_log.jsonl, engine_watch.json, engine_sales.jsonl, engine_rate.json (last divine rate read), next to this file.
+Logs: engine_price_log.jsonl, engine_watch.json, engine_sales.jsonl, engine_rate.json (last divine rate read),
+engine_league.json (last league found), next to this file.
 
 Each part below is the code of one former file. THIS file is the one to edit: the old checker's own pricing and the old-vs-engine
 `compare` command were removed 2026-11-10 (the copies in old_checker_archive are history only).
 """
 import os, subprocess, sys, types
 
-VERSION = "1.0.54"
+VERSION = "1.0.55"
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 _PARTS = {}
@@ -466,7 +467,7 @@ ACCURACY_CLASSES = {"Gloves", "Daggers"} | ATTACK_ONLY
 HIGH_ACCURACY = 250
 
 
-HIGH_ATTR = int(os.environ.get("HIGH_ATTR", "40"))   # a single attribute from +40 is a real stat (top-tier rolls), below it filler
+HIGH_ATTR = 40   # a single attribute from +40 is a real stat (top-tier rolls), below it filler
 
 
 def is_filler(key, value, cls):
@@ -715,20 +716,27 @@ def trade_leagues():
     return seen
 
 
+class LeagueUnsure(RuntimeError):
+    """Your characters could not be read just now. leagues = the ones that exist, main = the likeliest."""
+
+
 def detect_league(accounts):
-    """Which league to price in: (league, why).
+    """Which league to price in: (league, why). Raises LeagueUnsure instead of guessing 3. when the character page did not answer.
     1. the character you last played (if the site flags one), 2. the newest trade league you have a character in,
     3. the current main trade league (softcore, not Ruthless). Solo Self-Found leagues can't trade, so they are skipped."""
     tl = trade_leagues()
-    main = next((l for l in tl if l.lower() not in PERMANENT and not l.lower().startswith(("hardcore", "hc ", "ruthless"))), tl[0] if tl else "Standard")
-    chars = []
+    if not tl:
+        raise RuntimeError("the trade site sent no list of leagues")
+    main = next((l for l in tl if l.lower() not in PERMANENT and not l.lower().startswith(("hardcore", "hc ", "ruthless"))), tl[0])
+    chars, down = [], None
     for acc in [a.strip() for a in (accounts or "").split(",") if a.strip()]:
         try:
             url = "%s/character-window/get-characters?accountName=%s&realm=pc" % (BASE, urllib.parse.quote(acc))
             with urllib.request.urlopen(urllib.request.Request(url, headers={"User-Agent": UA}), timeout=15) as r:
                 chars += [c for c in json.load(r) if isinstance(c, dict)]
-        except Exception:
-            pass  # private profile or site down: use the next rule
+        except Exception as e:
+            if not (400 <= getattr(e, "code", 0) < 500 and e.code != 429):   # (4xx: a private profile or a wrong name - it stays so)
+                down = e
     last = next((c for c in chars if c.get("lastActive")), None)
     if last and last.get("league") in tl:
         return last["league"], "your last played character (%s)" % last.get("name", "?")
@@ -736,6 +744,11 @@ def detect_league(accounts):
     newest = next((l for l in tl if l in mine and l.lower() not in PERMANENT), None)
     if newest:
         return newest, "newest league you have a character in"
+    if down:
+        # (a Hardcore player got softcore prices after one failed look-up: reviewer, 2026-12-25)
+        err = LeagueUnsure("your characters could not be read: %s" % down)
+        err.leagues, err.main = tl, main
+        raise err
     return main, "current main trade league"
 
 
@@ -870,8 +883,29 @@ HERE = os.path.dirname(os.path.abspath(__file__))
 base = sys.modules["poe_price_engine_base"]   # bundled in poe_prices.py
 
 # from the base (the overlay calls these too)
-detect_league = base.detect_league
 load_stats = base.load_stats
+LEAGUE_PATH = os.path.join(HERE, "engine_league.json")   # the last league found: used when it can't be found at start-up
+
+
+def detect_league(accounts):
+    """The league to price in (see the base). Every one found is saved for saved_league."""
+    lg, why = base.detect_league(accounts)
+    try:
+        _write_json(LEAGUE_PATH, {"league": lg, "time": _now()})
+    except Exception:
+        pass
+    return lg, why
+
+
+def saved_league():
+    """The last league found, or None."""
+    try:
+        with open(LEAGUE_PATH, encoding="utf-8") as f:
+            return json.load(f)["league"] or None
+    except Exception:
+        return None
+
+
 RATE_PATH = os.path.join(HERE, "engine_rate.json")   # the last divine rate read, per league: the fallback when today's can't be read
 
 
@@ -1532,18 +1566,17 @@ def key_stats(it, mods, role):
                 continue  # a fixed line: every copy of this unique has it, nothing to compare
             else:
                 wt = max(wt, 4)
-                if not os.environ.get("UNIQUE_DROP_OLD"):
-                    # what a unique is bought for is its own rolls (Circle of Regret, 2026-12-18: a synthesised "minions have 7%
-                    # movement speed" was kept and both Herald of Thunder rolls were dropped first):
-                    # (only implicits: a unique's OWN minion rolls are what Violent Dead / Soulwrest are bought for)
-                    if m["kind"] == "implicit" and R_MINION.search(m["key"].lower()) and role != "minion":
-                        wt = 1      # a minion implicit (synthesis) on gear that isn't for minions: nobody pays for it
-                    elif m["kind"] == "implicit" and it.get("synthesised") and (mod_weight(it, m["key"], v) < 3 or PLAIN_SYNTH.match(m["key"].lower())):
-                        wt = 1      # an ordinary synthesis implicit: shown, not searched (see PLAIN_SYNTH)
-                    elif m["kind"] == "implicit" and not it.get("synthesised"):
-                        wt = 3      # a base implicit (a dagger's crit): still searched, but dropped before the unique's own rolls
-                                    # (drop_first, see drop_least). A GOOD synthesis implicit (speed, crit, life, a curse on hit...)
-                                    # keeps its weight: a synthesised unique can be bought for it
+                # what a unique is bought for is its own rolls (Circle of Regret, 2026-12-18: a synthesised "minions have 7%
+                # movement speed" was kept and both Herald of Thunder rolls were dropped first):
+                # (only implicits: a unique's OWN minion rolls are what Violent Dead / Soulwrest are bought for)
+                if m["kind"] == "implicit" and R_MINION.search(m["key"].lower()) and role != "minion":
+                    wt = 1      # a minion implicit (synthesis) on gear that isn't for minions: nobody pays for it
+                elif m["kind"] == "implicit" and it.get("synthesised") and (mod_weight(it, m["key"], v) < 3 or PLAIN_SYNTH.match(m["key"].lower())):
+                    wt = 1      # an ordinary synthesis implicit: shown, not searched (see PLAIN_SYNTH)
+                elif m["kind"] == "implicit" and not it.get("synthesised"):
+                    wt = 3      # a base implicit (a dagger's crit): still searched, but dropped before the unique's own rolls
+                                # (drop_first, see drop_least). A GOOD synthesis implicit (speed, crit, life, a curse on hit...)
+                                # keeps its weight: a synthesised unique can be bought for it
         if it["base"].endswith("Cluster Jewel"):
             # a cluster jewel is bought for its notables; the small passives' extra "+18 to Evasion" is filler (Dusk Stone: the two
             # small extras weighed more than Hulking Corpses itself)
@@ -1562,7 +1595,7 @@ def key_stats(it, mods, role):
                  "minor": every and wt < 3, "flip": flip,
                  "extra_imp": it["rarity"] == "Unique" and m["kind"] == "implicit" and bool(m["special"] or it.get("synthesised")),
                  "drop_first": bool(it["rarity"] == "Unique" and m["kind"] == "implicit" and not m["special"]
-                                    and not it.get("synthesised") and not os.environ.get("UNIQUE_DROP_OLD")),
+                                    and not it.get("synthesised")),
                  # a top-tier (1-2) roll of a stat that matters: a listing WITHOUT it can't be a close match, even when it was left
                  # out of the search (Cataclysm Road: T1 92.6 life regen, 1c from boots with no regen at all; Awakened: 10c)
                  # ...a ROLL: a fixed one-tier mod ("Remove Ignite and Burning when you use a Flask", always "tier 1") isn't a top roll
@@ -1928,14 +1961,13 @@ FLOOR_CHECK_MIN = 20   # an "at least" this high (chaos)...
 FLOOR_CHECK_FEW = 5    # ...from fewer listings than this missing one stat: check my top stat alone (see judged)
 FEW_GOOD = 5           # fewer than this with all my stats, all clearly better: only a ceiling (see good)
 SAME_LACK = 0.05      # two "missing one stat" groups this close in how much they lack: about equally important stats
-BETTER_MIN = float(os.environ.get("BETTER_MIN", "0.05"))  # A/B test switch; at least this much better overall ("a bit better" in the box): mine is priced a step under it
+BETTER_MIN = 0.05  # at least this much better overall ("a bit better" in the box): mine is priced a step under it
 GOOD = 0.05        # as good as mine: at most this share worse overall (better by any amount) - the cheapest such sets the price
 FAR_BETTER = 0.5   # ...unless even the cheapest as-good one is this share better than mine: then it's only a roof
 UNDER_MAX = 1.5    # priced under a clearly better listing: its price / how much better it is, at most a third off (/ 1.5)
 CAP_WORSE = 0.11    # with as-good listings there, only listings at most this much weaker on my stats may cap below them
                     # (0.10 -> 0.11, your call 2026-12-17: Rift Gyre 8c under a 10c as-good ring, while six 11% weaker were 1c)
 EXTRA_CREDIT = 0.5  # a capping listing's extras (what mine lacks) count half; none if it is worse than mine on my stats
-ONE_SHORT = 0.25   # ...and a listing at most this share worse (one of my stats short) but much better overall can cap it
 CLOSE_TOL = 0.10   # a roll within 10% of mine counts as the same
 CLOSE_SPAN = 0.40  # ... and the difference counts in full once it is 50% apart
 FILLER_SHORT = 0.5  # a listing short of one of my set-aside (filler) stats: that counts half against it
@@ -2129,7 +2161,7 @@ def judge(pool, cheapest=False):
         # no group of 3: the cheapest of all of them (reviewer, 2026-12-18: a single 300c listing missing another stat set
         # "at least 300c" next to 1c / 2c ones)
         lows = max(cand, key=lambda g: (g[0]["chaos"], len(g))) if cand else sorted(weak, key=lambda l: l["chaos"])[:3]
-        if cand and os.environ.get("FLOOR_SAME") != "0":
+        if cand:
             # ...the dearer group only when what it lacks matters clearly LESS than what the cheaper groups lack (Corpse Urge).
             # Lacking stats about as important as each other (within SAME_LACK of my item's worth), the gap in price comes from
             # their OTHER mods, not mine: the cheaper group is the floor (Hollow Barb, 2026-12-20: jewels without its kill-damage
@@ -2641,7 +2673,7 @@ def _check(text, league, rate, me="", craft=None, six=False, limit=None, main_on
             l["lacks"] = missing_top(mine_vec, their_vec)
             l["lacks_top"] = l["lacks"] is not None
             gone = [k for k, s in mine_vec.items() if s.get("key") and (s["v"] or 0) > 0 and not ((their_vec.get(k) or {}).get("v") or 0)]
-            l["missing"] = os.environ.get("UNDER_MISSING") != "1" and bool(gone)
+            l["missing"] = bool(gone)
             if l["missing"] and not l["lacks_top"]:
                 l["lacks"], l["lacks_top"] = gone[0], True
             return True
@@ -2651,24 +2683,11 @@ def _check(text, league, rate, me="", craft=None, six=False, limit=None, main_on
     for si, group in [(i, f[1]) for i, f in enumerate(found)] + [(None, ceiling)]:
         for l in group:
             li = l.pop("item", None)
+            if li:   # (a rare's `ceiling` is the first search's own listings: read once already)
+                l["_li"] = li   # for the log
             if not (mine_vec and li):
                 continue
-            try:
-                their_vec = stat_vector(listing_it(it, li), listing_mods(li), role)
-                l["worse"], l["better"] = closeness(mine_vec, their_vec)
-                # any of my key stats rolled higher on it (jewels: then mine is priced under it - see below)
-                l["higher"] = any(s.get("key") and s["v"] is not None and (their_vec.get(k) or {}).get("v") is not None
-                                  and their_vec[k]["v"] > s["v"] + 1e-6 for k, s in mine_vec.items())
-                l["lacks"] = missing_top(mine_vec, their_vec)
-                l["lacks_top"] = l["lacks"] is not None
-                # it doesn't have one of my key stats at all: however much better overall, it never caps / sets my price
-                # (your rule, 2026-12-19). UNDER_MISSING=1 = the old behaviour, for A/B tests.
-                gone = [k for k, s in mine_vec.items() if s.get("key") and (s["v"] or 0) > 0 and not ((their_vec.get(k) or {}).get("v") or 0)]
-                l["missing"] = os.environ.get("UNDER_MISSING") != "1" and bool(gone)
-                if l["missing"] and not l["lacks_top"]:
-                    # treated like one missing a top stat: never "as good", never a cap, only an "at least" floor
-                    l["lacks"], l["lacks_top"] = gone[0], True
-            except Exception:
+            if not compare(l, li):
                 continue
             if l["worse"] <= CLOSE and l["better"] <= CLOSE and not l["lacks_top"] and l["id"] not in seen_ids:
                 seen_ids.add(l["id"])
@@ -2686,7 +2705,7 @@ def _check(text, league, rate, me="", craft=None, six=False, limit=None, main_on
     # as good as mine: a rare listing no more than GOOD worse than mine overall (better by any amount) and not missing a
     # top-tier stat of mine, from every search. The cheapest of them is the price: a buyer takes it before mine (your call,
     # 2026-12-11: Apocalypse Turn showed 3c - a median capped at the 2nd better item - while a better ring was listed at 1c)
-    good, gstep, over = [], {}, []   # gstep: listing id -> the search step it was first found in; over: see below
+    good, gstep = [], {}   # gstep: listing id -> the search step it was first found in
     if new_flow and mine_vec:
         gp = {}
         for si, group in [(i, f[1]) for i, f in enumerate(found)] + [(None, ceiling)]:
@@ -2696,46 +2715,16 @@ def _check(text, league, rate, me="", craft=None, six=False, limit=None, main_on
                     if si is not None:
                         gstep[l["id"]] = si
         good = sorted(gp.values(), key=lambda l: l["chaos"])
-        # every as-good listing far stronger than mine (Spirit Hold: 80c / 280c / 560c, each ~2x mine): that's a roof, not my
-        # price. A listing missing one of my stats but much better overall (at most a quarter worse, at least a fifth better in
-        # all) is then what a buyer takes instead (Spirit Hold: 1c rings with 4 of its 5 stats and a lot more - your check,
-        # 2026-12-12). Only when the as-good ones are all far better, so Cataclysm Road (as-good boots close to it) is unchanged.
-        if good and good[0]["better"] > FAR_BETTER:
-            seen_ids = set(gp)
-            over = {}
-            for group in [f[1] for f in found] + [ceiling]:
-                for l in group:
-                    if ("worse" in l and l["id"] not in seen_ids and l["worse"] <= ONE_SHORT and not l.get("missing")
-                            and 1 - l["worse"] + l["better"] >= 1 + CLOSE and l["chaos"] < good[0]["chaos"]):
-                        over.setdefault(l["id"], l)
-            over = sorted(over.values(), key=lambda l: l["chaos"])
-        elif not good:
-            # nothing as good as mine at all: a listing at most a quarter worse (one of my stats short) but at least a fifth better
-            # overall caps whatever price the close matches / judgement give below (Behemoth Pendant, 2026-12-13: 25c from 3
-            # amulets with all four stats, while ones with its DoT multiplier and much more, short only its fire damage, were 1-2c.
-            # Log replay: 3 of 47 such rares change - Ancient Orb 2->1, Foul Song 5->3, Chimeric Creed 20->1)
-            over = {}
-            for group in [f[1] for f in found] + [ceiling]:
-                for l in group:
-                    if "worse" in l and l["worse"] <= ONE_SHORT and not l.get("missing") and 1 - l["worse"] + l["better"] >= 1 + CLOSE:
-                        over.setdefault(l["id"], l)
-            over = sorted(over.values(), key=lambda l: l["chaos"])
-    if os.environ.get("UNDER_MISSING") != "1":
-        # (your rule, 2026-12-19) a listing short of one of my stats never caps / sets my price, however much better overall:
-        # the whole "much better overall, short of one of your stats" cap is off (Phoenix Noose / Blight Song were still capped
-        # by listings missing a non-key stat of theirs)
-        over = []
-        if good and good[0]["better"] > FAR_BETTER:
-            # ...and when every listing with all my stats is FAR better (Glyph Branch, 2026-12-19: one 2 div wand 82% better was
-            # the only one, so mine came out 1.5 div), those are only a roof: the judgement below gives "at least" from the
-            # listings missing one stat, with the far-better one as "at most"
-            good = []
-        elif (good and not by_close and len(good) < FEW_GOOD and min(l["better"] for l in good) >= CLOSE
-              and os.environ.get("ROOF_FEW") != "0"):
-            # ...and so are just a FEW with all my stats, every one clearly better (by their own extra mods, mostly): they say what
-            # mine is worth at most, not what it sells for (2026-12-20 log check: Luminous Star 35c under 4 jewels at 40-80c, while
-            # 471 missing one of its stats were 1c; Hollow Sphere ~1 div under the only 2 with its fractured mod, similar 10-20c)
-            good = []
+    if good and good[0]["better"] > FAR_BETTER:
+        # ...and when every listing with all my stats is FAR better (Glyph Branch, 2026-12-19: one 2 div wand 82% better was
+        # the only one, so mine came out 1.5 div), those are only a roof: the judgement below gives "at least" from the
+        # listings missing one stat, with the far-better one as "at most"
+        good = []
+    elif (good and not by_close and len(good) < FEW_GOOD and min(l["better"] for l in good) >= CLOSE):
+        # ...and so are just a FEW with all my stats, every one clearly better (by their own extra mods, mostly): they say what
+        # mine is worth at most, not what it sells for (2026-12-20 log check: Luminous Star 35c under 4 jewels at 40-80c, while
+        # 471 missing one of its stats were 1c; Hollow Sphere ~1 div under the only 2 with its fractured mod, similar 10-20c)
+        good = []
     judged = None
     if not by_close and mine_vec and not good:
         pool = {}
@@ -2750,7 +2739,7 @@ def _check(text, league, rate, me="", craft=None, six=False, limit=None, main_on
         # search, my most important stat alone, and the floor is the cheapest of all of them. FLOOR_CHECK=0 = the old behaviour.
         weak_n = len([l for l in pool.values() if l.get("lacks_top")])
         if (not full() and judged and judged.get("floor") and judged["price"] >= FLOOR_CHECK_MIN and weak_n < FLOOR_CHECK_FEW
-                and new_flow and mod_keys and os.environ.get("FLOOR_CHECK") != "0"):
+                and new_flow and mod_keys):
             top_keys = [k for k in keys if k is mod_keys[0] or k.get("must") or k.get("fractured")
                         or (k["kind"] in ("weapon", "defence", "enchant", "defence_floor") and not k.get("soft"))]
             try:
@@ -2758,7 +2747,7 @@ def _check(text, league, rate, me="", craft=None, six=False, limit=None, main_on
                 tt, tl, ts = run(tq, league, mine, rate, fetch=20)
                 trail.append("only %s (the few found missing one stat were pricey): %d" % (mod_keys[0]["label"], tt))
                 for l in tl:
-                    li = l.pop("item", None)
+                    li = l["_li"] = l.pop("item", None)
                     if li and l["id"] not in pool and compare(l, li):
                         if not l["lacks_top"]:
                             l["lacks"], l["lacks_top"] = ("only", "top"), True   # mine has more of my key stats: still weaker
@@ -2826,15 +2815,13 @@ def _check(text, league, rate, me="", craft=None, six=False, limit=None, main_on
     # weaker one caps ABOVE its price (reviewer, 2026-12-16: Grim Knuckle 5c from a ring 12% worse on its stats, close matches
     # 20-40c; Honour Cut / Spirit Hope capped by clusters "100-190% better" from extra notables). A one-stat-short `over`
     # listing is short by nature: its extras keep half credit.
-    over_ids = {id(l) for l in over}
-    pratio = lambda l: 1 - l["worse"] + (EXTRA_CREDIT * l["better"] if (l["worse"] <= GOOD or id(l) in over_ids) else 0)
+    pratio = lambda l: 1 - l["worse"] + (EXTRA_CREDIT * l["better"] if l["worse"] <= GOOD else 0)
     below0 = lambda l: l["chaos"] / min(UNDER_MAX, pratio(l)) if ("worse" in l and pratio(l) > 1 + CLOSE) else l["chaos"]
     # any listing as good as mine and BETTER (a bit better or more: the box's "a bit better" / "better than yours") puts mine at
     # least one price step under it (your rule, 2026-12-19: Tempest Nails was 50c, equal to one 32% better at 50c).
     # UNDER_BETTER=0 = the old behaviour, for A/B tests.
     step_under = lambda c: base.tidy(c - 1e-6, rate, down=True) if c > 1 else c
-    below = lambda l: (min(below0(l), step_under(l["chaos"])) if ("worse" in l and l["worse"] <= GOOD and l["better"] > 0 and ratio(l) >= 1 + BETTER_MIN
-                                                                    and os.environ.get("UNDER_BETTER") != "0") else below0(l))
+    below = lambda l: (min(below0(l), step_under(l["chaos"])) if ("worse" in l and l["worse"] <= GOOD and l["better"] > 0 and ratio(l) >= 1 + BETTER_MIN) else below0(l))
     cap_at = lambda c: (below(c) if pratio(c) > 1 + CLOSE else c["chaos"] / min(1.0, max(0.5, pratio(c)))) if "worse" in c else c["chaos"]
     cl = sorted(cl, key=cap_at)
     roof_under = None   # priced under a clearly better listing: the final rounding must stay under its price
@@ -2846,18 +2833,6 @@ def _check(text, league, rate, me="", craft=None, six=False, limit=None, main_on
         if r >= 1 + CLOSE:
             return "better than yours (about %d%% better)" % round((r - 1) * 100)
         return "a bit better than yours" if r >= 1.05 else "about the same as yours"
-    # a much-better-overall listing short of one of my stats (`over`) caps BELOW its price too, by how much better it is, like an
-    # as-good one (your report, 2026-12-14: Sorrow Eye priced 55c, equal to a 55c ring 25% better overall)
-    over_setter = min(over, key=below) if over else None
-    over_after_judged = False
-
-    def over_source(ceil):
-        o = over_setter
-        if ceil < o["chaos"]:
-            return "capped under an item much better overall (short of one of your stats) listed for %s (about %d%% better than yours)" % (
-                fmt(o["chaos"], rate), round((ratio(o) - 1) * 100))
-        n = len([l for l in over if l["chaos"] <= ceil])
-        return "capped: %d much better overall (each short of one of your stats) %s listed for %s or less" % (n, "is" if n == 1 else "are", fmt(ceil, rate))
 
     def cap_source(c, ceil, pool=None):
         # pool: the listings that may cap (clg when as-good ones exist), so the count matches the rows marked (review 1.0.39)
@@ -2901,60 +2876,25 @@ def _check(text, league, rate, me="", craft=None, six=False, limit=None, main_on
         # Armageddon Song 3c from a wand 17% weaker made up by extras, while the cheapest as good was 10c; Maelström Spiral 20c
         # from one 24% weaker). Weaker ones still cap when nothing as good is listed (the block above).
         clg = [c for c in cl if c.get("worse", 0) <= CAP_WORSE]
-        if clg and cap_at(clg[0]) < price:
-            price = typical = ceil = cap_at(clg[0])
+        caps = sorted(clg + [l for l in close if l["worse"] <= CAP_WORSE], key=cap_at)
+        if caps and cap_at(caps[0]) < price:
+            top, near = caps[0], bool(caps[0].get("close"))
+            price = typical = ceil = cap_at(top)
             capped = True
-            source = cap_source(clg[0], ceil, clg)
-            roof_under = clg[0]["chaos"] if ceil < clg[0]["chaos"] else None
+            source = ("capped: a close match (about as good as yours, a little weaker on minor stats) is listed for %s" % fmt(top["chaos"], rate)
+                      if near else cap_source(top, ceil, clg))
+            roof_under = top["chaos"] if not near and ceil < top["chaos"] else None
             for l in good:
                 l.pop("used", None)
             setter.pop("match", None)   # it no longer sets the price (box label and log "g")
             setter["note"] = good_note(setter)
-            for c in clg:
-                if cap_at(c) <= ceil:
+            for c in caps:
+                if cap_at(c) <= ceil and bool(c.get("close")) == near:
                     c.pop("note", None)
-                    c.update(cap=True, more_mods=True, why="about as good or better on the key stats")
-        # ...nor above a close match listed for less: near-identical to mine, a little short on minor stats, raised for that
-        # (your report, 2026-12-16: Gale Vessel 150c from one as-good jewel, while two with the same passives, enchant and both
-        # notables, short only +8% res, were 20c)
-        near_close = sorted((l for l in close if "worse" in l and l["worse"] <= CAP_WORSE and not l.get("lacks_top")), key=cap_at)
-        if near_close and cap_at(near_close[0]) < price:
-            price = typical = ceil = cap_at(near_close[0])
-            capped, roof_under = True, None
-            source = "capped: a close match (about as good as yours, a little weaker on minor stats) is listed for %s" % fmt(near_close[0]["chaos"], rate)
-            for l in good + cl:
-                l.pop("used", None)
-            setter.pop("match", None)
-            setter["note"] = good_note(setter)
-            for c in cl:
-                for k in ("cap", "more_mods", "why"):
-                    c.pop(k, None)
-            # (a note, not "why": the box puts "better:" before a cap row's why, and these are a little WEAKER - review 2026-12-16)
-            for l in near_close:
-                if cap_at(l) <= ceil:
-                    l.update(cap=True, note="close match, listed for less")
-        if over and below(over_setter) < price:
-            # (see `over` above) the as-good listings are all far stronger than mine: one much better overall, short of one of my
-            # stats, listed for less, caps it
-            price = typical = ceil = below(over_setter)
-            capped, roof_under = True, (over_setter["chaos"] if ceil < over_setter["chaos"] else None)
-            source = over_source(ceil)
-            for l in good + cl:
-                l.pop("used", None)
-            setter.pop("match", None)   # it no longer sets the price (box label and log "g")
-            setter["note"] = good_note(setter)
-            for c in cl:   # an earlier cl cap no longer sets the price either
-                for k in ("cap", "more_mods", "why"):
-                    c.pop(k, None)
-            for l in near_close:   # ...nor an earlier close-match cap (review 2026-12-16: its row kept "listed for less", log "x")
-                if l.get("cap"):
-                    l.pop("cap", None)
-                    l.pop("note", None)
-            for l in over:
-                if l["chaos"] <= over_setter["chaos"]:
-                    l.update(cap=True, more_mods=True, why="much better overall, without one of your stats")
+                    c.update({"cap": True, "note": "close match, listed for less"} if near else
+                             {"cap": True, "more_mods": True, "why": "about as good or better on the key stats"})
         left_out = []   # compared on every stat, so nothing left out made the price
-        like = sorted({l["id"]: l for l in like + good + [c for c in cl + over if c.get("cap")]}.values(), key=lambda l: l["chaos"])
+        like = sorted({l["id"]: l for l in like + good + [c for c in cl if c.get("cap")]}.values(), key=lambda l: l["chaos"])
         # `track` watches the as-good listings, in the search most of them came from (was the weaker ones of the price search)
         at = [gstep[l["id"]] for l in good if l["id"] in gstep]
         if at:
@@ -2990,22 +2930,6 @@ def _check(text, league, rate, me="", craft=None, six=False, limit=None, main_on
                 l.update(more_mods=True, why="about %d%% better than yours" % round((l["ratio"] - 1) * 100))
             elif l["ratio"] <= 0.9:
                 l["weaker"] = round((1 - l["ratio"]) * 100)
-    if not good and over and price is not None and below(over_setter) < price:
-        # (see `over` above) nothing as good as mine: one much better overall, short of one of my stats, listed for less caps it
-        for l in like + ceiling:   # no longer what set the price: their marks go (box rows and log flags)
-            l.pop("used", None)
-            l.pop("note", None)   # the judged floor's "missing one..." / "the most yours is worth" (review 2026-12-16)
-            if l.get("cap"):
-                for k in ("cap", "more_mods", "why"):
-                    l.pop(k, None)
-        price = typical = ceil = below(over_setter)
-        capped, roof_under = True, (over_setter["chaos"] if ceil < over_setter["chaos"] else None)
-        over_after_judged = bool(judged)   # this cap replaces the judged price: its rounding rule applies (below)
-        source = over_source(ceil)
-        for l in over:
-            if l["chaos"] <= over_setter["chaos"]:
-                l.update(cap=True, more_mods=True, why="much better overall, without one of your stats")
-        like = sorted({l["id"]: l for l in like + [l for l in over if l.get("cap")]}.values(), key=lambda l: l["chaos"])
     shown = {l["id"]: l for l in like}
     for c in ceiling + cl:   # (cl: a cap from any search since 1.0.32 - review 2026-12-16: the 5c listing that set it wasn't shown)
         if c.get("cap") and c["id"] not in shown:
@@ -3055,7 +2979,7 @@ def _check(text, league, rate, me="", craft=None, six=False, limit=None, main_on
         return base.add_ninja(out, it, league, rate)
     n = len(use)
     out["suggested_chaos"] = out["fair_chaos"] = base.tidy(price, rate, down=bool(good or (ceil is not None and price == ceil) or (judged and (judged["roof"] or judged.get("floor")))))
-    if roof_under is not None and (not judged or over_after_judged):
+    if roof_under is not None and not judged:
         # priced under a clearly better listing: the nearest tidy step, as long as it stays under that listing (rounding down
         # turned a third off into half: 13c under a 20c item became 10c)
         near = base.tidy(price, rate)
@@ -3063,7 +2987,7 @@ def _check(text, league, rate, me="", craft=None, six=False, limit=None, main_on
         # 2026-12-16). Each listing's limit: a clearly better one (incl. the one that sets the price) its listed price, which the
         # rounding must stay under; one about as good, or a bit weaker (raised for that), its cap_at, which it may reach.
         lim = lambda l: (l["chaos"] - 1e-9) if ("worse" in l and pratio(l) > 1 + CLOSE) else cap_at(l)
-        limits = [lim(l) for l in good + cl + [c for c in close if "worse" in c and not c.get("lacks_top")] + over]
+        limits = [lim(l) for l in good + cl + [c for c in close if "worse" in c and not c.get("lacks_top")]]
         if near < roof_under and all(near <= x + 1e-9 for x in limits):
             out["suggested_chaos"] = out["fair_chaos"] = near
     if is_jewel(it) and good and not judged:
@@ -3072,7 +2996,7 @@ def _check(text, league, rate, me="", craft=None, six=False, limit=None, main_on
         # Jewels with higher rolls that are a little short elsewhere (the caps: cl / over / close) count too, so an exact match
         # can't lift the price back above one of them (reviewer, 2026-12-18). Caps from weaker jewels may be overruled.
         step = lambda c: base.tidy(c - 1e-6, rate, down=True) if c > 1 else c
-        hi = [c for c in cl + over + close if "worse" in c and c.get("higher") and not c.get("lacks_top")]
+        hi = [c for c in cl + close if "worse" in c and c.get("higher") and not c.get("lacks_top")]
         pool = list({id(l): l for l in list(good) + hi}.values())
         cand = [(step(l["chaos"]) if l.get("higher") else l["chaos"], l) for l in pool]
         jp, jl = min(cand, key=lambda x: (x[0], not x[1].get("higher")))
@@ -3080,7 +3004,7 @@ def _check(text, league, rate, me="", craft=None, six=False, limit=None, main_on
         source = ("under a jewel with higher rolls listed for %s" % fmt(jl["chaos"], rate)) if jl.get("higher") else \
             "the cheapest jewel with the same stats as yours"
         # the box rows / log flags: only the jewel that sets the price is marked (reviewer, 2026-12-18)
-        for l in like + ceiling + good + cl + over + close:
+        for l in like + ceiling + good + cl + close:
             for k in ("used", "match", "cap", "more_mods", "why"):
                 l.pop(k, None)
         for l in good:
@@ -3128,12 +3052,7 @@ def _check(text, league, rate, me="", craft=None, six=False, limit=None, main_on
         out["judged"] = True
         out["summary"] = "the %d listings most like yours, compared stat by stat" % len(judged["near"])
         reasons = ["nothing listed is a close match: this is a judgement from how the nearest listings' stats compare with yours"]
-        if over_after_judged:
-            # an item much better overall (short of one of my stats) capped the judged price: a top, not a floor
-            out["summary"] = "nothing listed has all your important stats"
-            reasons = ["nothing listed has all your important stats; one much better overall (short of one of them) is listed for %s, so yours is priced under it" % (
-                fmt(over_setter["chaos"], rate))]
-        elif judged.get("floor"):
+        if judged.get("floor"):
             # only weaker items are listed: a floor, not a price. With a better item listed, the range between the two
             out["at_least"] = True
             out["summary"] = "nothing listed has all your important stats"
@@ -3158,6 +3077,8 @@ def _check(text, league, rate, me="", craft=None, six=False, limit=None, main_on
         notes.append("priced as a%s %s item" % ("n" if role == "attack" else "", role))
     out["low_conf"] = low
     out["notes"] = "; ".join(notes)
+    lone = None if judged else lone_cheapest([l for l in good + close + cl if "worse" in l and l["worse"] <= CAP_WORSE and not l.get("lacks_top")])
+    priced = out["suggested_chaos"]
     out = base.add_ninja(out, it, league, rate)
     if unique and limit is None:
         out = implicit_check(out, it, used_keys, lambda q: run(q, league, mine, rate, fetch=10), rate)
@@ -3171,7 +3092,22 @@ def _check(text, league, rate, me="", craft=None, six=False, limit=None, main_on
                 out["confidence"] = "Low"   # the limit is close, or the site failed: the price as it was
         else:
             out["confidence"] = "Low"   # only small stats: a handful of asking prices for a jewel few people look for
+    if lone and priced and priced < lone[1] and out.get("suggested_chaos") == priced:   # (another price = one of the checks above replaced it)
+        out["confidence"] = "Low" if lone[1] >= LONE_LOW * lone[0] or out.get("confidence") == "Low" else "Medium"
+        out["notes"] = "; ".join(x for x in ("only one as good as yours is listed for %s, the next %s %s" % (
+            fmt(lone[0], rate), "is" if len(lone) == 2 else "are", " and ".join(fmt(c, rate) for c in lone[1:])), out.get("notes")) if x)
     return ninja_check(out, rate)
+
+
+LONE = 2       # the next listing as good as mine is at least this many times the cheapest: the price rests on that one alone
+LONE_LOW = 5   # ...this many times: Low confidence
+
+
+def lone_cheapest(ls):
+    """[cheapest, next, third] prices when ONE listing as good as mine is far under the rest, else None. The price stays (the cheapest
+    as good sets it: your rule), but the box says so (Blood Fingers, 2026-12-22: one at 20c, the next five at 1 div)."""
+    c = sorted(l["chaos"] for l in {l["id"]: l for l in ls}.values())
+    return c[:3] if len(c) > 1 and c[1] >= LONE * c[0] and c[1] - c[0] >= GAP_CHAOS else None
 
 
 def far_from_ninja(out):
@@ -3562,10 +3498,11 @@ def _now():
 
 def _compact(fetched):
     """The listings a check looked at, small: step (search number, or "ceiling"), price in chaos, how much worse / better than
-    mine, age in days, and the marks pricing gave it. No seller names. About 2 KB per check."""
+    mine, age in days, the marks pricing gave it, and its stats ("m" / "x", once per listing), so a change to the weights or the
+    comparison can be replayed on real listings (reviewer, 2026-12-25). No seller names. About 10 KB per check."""
     if not fetched:
         return None
-    rows, seen = [], set()
+    rows, seen, have = [], set(), set()
     for step, l in fetched:
         if (step, l.get("id")) in seen:
             continue
@@ -3579,14 +3516,20 @@ def _compact(fetched):
         f = "".join(c for k, c in (("used", "u"), ("close", "m"), ("cap", "x"), ("match", "g"), ("lacks_top", "v")) if l.get(k))
         if f:
             r["f"] = f
+        li = l.get("_li")
+        if li and l.get("id") not in have:
+            have.add(l.get("id"))
+            r["m"] = [list(x) for x in li["lines"]]
+            if li["ext"]:
+                r["x"] = li["ext"]
         rows.append(r)
     return rows
 
 
 def _log(ev):
-    """One line of JSON per check (rotated at 5 MB). Never breaks a check."""
+    """One line of JSON per check (rotated at 30 MB). Never breaks a check."""
     try:
-        if os.path.exists(LOG_PATH) and os.path.getsize(LOG_PATH) > 5000000:
+        if os.path.exists(LOG_PATH) and os.path.getsize(LOG_PATH) > 30000000:
             os.replace(LOG_PATH, LOG_PATH + ".old")
         ev["time"] = _now()
         with open(LOG_PATH, "a", encoding="utf-8") as f:
@@ -3637,7 +3580,12 @@ def _watch_add(entry):
     try:
         with _locked(WATCH_PATH):
             w = json.load(open(WATCH_PATH, encoding="utf-8")) if os.path.exists(WATCH_PATH) else []
-            _write_json(WATCH_PATH, (w + [entry])[-300:])
+            # the same search twice says nothing new and costs a search a day: a repeat within a day is skipped (the first one's 14
+            # days go on), a later one replaces it
+            same = [e for e in w if e["query"] == entry["query"] and e["league"] == entry["league"]]
+            if any((datetime.fromisoformat(entry["time"]) - datetime.fromisoformat(e["time"])).days < 1 for e in same):
+                return
+            _write_json(WATCH_PATH, ([e for e in w if not any(e is s for s in same)] + [entry])[-300:])
     except Exception as e:
         print("Watch list not updated (%s) - the price itself is fine" % e)
 
@@ -3670,6 +3618,27 @@ def track_due():
                 and (not e.get("tracked") or (now - datetime.fromisoformat(e["tracked"])).days >= 1) and e.get("seen")])
 
 
+def still_gone(listings, rate=None):
+    """Those of the listings the trade site no longer has (fetched by id, 10 per request; no search). The others get today's price."""
+    out = []
+    for i in range(0, len(listings), 10):
+        part = listings[i:i + 10]
+        res = base.call("GET", "/api/trade/fetch/" + ",".join(s["id"] for s in part))["result"]
+        if len(res) != len(part):
+            raise RuntimeError("the trade site answered for %d of %d listings" % (len(res), len(part)))
+        for s, r in zip(part, res):
+            if r is None or r.get("gone"):
+                out.append(s)
+            elif rate and (r.get("listing") or {}).get("price"):
+                s["chaos"] = base.to_chaos(r["listing"]["price"], rate) or s["chaos"]
+    return out
+
+
+def bad_entry(ex):
+    """The site refuses this one search (its league ended...), not a limit, a block or a lost connection: go on with the next one."""
+    return bool(re.search(r"returned HTTP 4(?!03|29)|the trade site answered for", str(ex)))
+
+
 def track(max_searches=8, pause=40, quiet=False):   # 40 s: 8 searches over ~5 min, not 2.5 (your ~8 / 5 min limit)
     """Re-run watched searches (oldest first, checked 1-14 days ago, each at most once a day). Listings seen before that are gone now
     were most likely bought: recorded with their price in engine_sales.jsonl. Paced; stops on any rate-limit message.
@@ -3690,18 +3659,32 @@ def track(max_searches=8, pause=40, quiet=False):   # 40 s: 8 searches over ~5 m
         except Exception as ex:
             if not quiet:
                 print("stopped:", ex)
+            if bad_entry(ex):
+                e["tracked"] = _now()   # not again today: it stayed first in line and blocked all the others (reviewer, 2026-12-25)
+                changed[(e["time"], e["name"])] = e
+                done += 1
+                continue
             break
         live = set(res.get("result", []))
-        if res.get("total", 0) > len(res.get("result", [])):
-            # more listings than one search returns (100): one seen further down may just be off the end, not sold
-            top_live = max((s["chaos"] for s in e["seen"] if s["id"] in live), default=0)
-            live |= {s["id"] for s in e["seen"] if s["chaos"] > top_live}
-        gone = [s for s in e["seen"] if s["id"] not in live]
+        # not in the search any more = sold, taken down, or only repriced off the end of its 100 results: 9 in 10 "sales" came from
+        # such searches (reviewer, 2026-12-25). So the site is asked about each: it says "gone" (or nothing) for one that is
+        missing = [s for s in e["seen"] if s["id"] not in live]
+        try:
+            gone = still_gone(missing, saved_rate(e["league"]))
+        except Exception as ex:
+            if not quiet:
+                print("stopped:", ex)
+            if bad_entry(ex):
+                e["tracked"] = _now()
+                changed[(e["time"], e["name"])] = e
+                done += 1
+                continue
+            break   # nothing recorded: this search is looked at again later
         for s in gone:
             with open(SALES_PATH, "a", encoding="utf-8") as f:
                 f.write(json.dumps(dict({"time": _now(), "name": e["name"], "checked": e["time"], "predicted": e["price"], "gone_chaos": s["chaos"],
-                                         "id": s["id"][:10]}, **({"w": s["w"], "b": s["b"]} if "w" in s else {}))) + "\n")
-        e["seen"] = [s for s in e["seen"] if s["id"] in live]
+                                         "id": s["id"][:10], "asked": True}, **({"w": s["w"], "b": s["b"]} if "w" in s else {}))) + "\n")
+        e["seen"] = [s for s in e["seen"] if not any(s is g for g in gone)]
         e["tracked"] = _now()
         changed[(e["time"], e["name"])] = e
         done += 1
@@ -3723,10 +3706,15 @@ def evaluate():
     if not os.path.exists(SALES_PATH):
         print("no disappeared listings recorded yet - run `track` on later days")
         return
-    by = defaultdict(list)
+    by, old = defaultdict(list), 0
     for l in open(SALES_PATH, encoding="utf-8"):
         r = json.loads(l)
-        by[(r["name"], r["checked"])].append(r)
+        if r.get("asked"):
+            by[(r["name"], r["checked"])].append(r)
+        else:
+            old += 1   # recorded before 2026-12-25: may only have been repriced (see track)
+    if old:
+        print("%d older records left out: those listings may not have been gone\n" % old)
     # how each gone listing compared with mine: recorded with it since 1.0.40, else looked up in the price log (same check time,
     # listing id prefix). Rows from before ids were recorded can't be matched: they count only in the "all" line.
     cmp = {}
@@ -4200,6 +4188,7 @@ class App:
                 self.rate, self.rate_saved = saved, True
         self.auto_league = str(cfg.get("league", "auto")).strip().lower() == "auto"
         self.league = None if self.auto_league else cfg["league"]  # "auto": found from your characters (see update_league)
+        self.league_known = not self.auto_league   # False = not found yet, or only the last one found in an earlier run
         self.root = tk.Tk()
         self.root.withdraw()
         self.q = queue.Queue()
@@ -4234,10 +4223,15 @@ class App:
         try:
             lg, why = self.checker.detect_league(self.cfg.get("accounts", ""))
         except Exception as e:
+            # never a guess (it was "Standard": every price came from the wrong league for half an hour - reviewer, 2026-12-25)
             if self.league is None:
-                self.league = "Standard"
-                print("Could not detect your league (%s) - using Standard until the next try" % e)
+                self.league, main = self.checker.saved_league(), getattr(e, "main", None)
+                if main and self.league not in e.leagues:
+                    self.league = main   # nothing saved, or that league has ended
+                print("Could not find your league (%s) - %s, trying again every minute" % (
+                    e, "using %s for now" % self.league if self.league else "no prices until it is found"))
             return False
+        self.league_known = True
         if lg != self.league:
             print("League: %s (%s)" % (lg, why))
             self.league = lg
@@ -4247,12 +4241,10 @@ class App:
     def rate_loop(self):
         """Keep the league (when "auto") and the chaos-per-divine rate up to date (the number in the config is only the fallback)."""
         while True:
-            self.update_league()
-            if not self.cfg.get("auto_rate"):
-                time.sleep(max(5, float(self.cfg.get("rate_refresh_minutes", 30))) * 60)
-                continue
-            self.update_rate()
-            time.sleep(max(5, float(self.cfg.get("rate_refresh_minutes", 30))) * 60)
+            changed = self.update_league()
+            if self.cfg.get("auto_rate") and self.league and (self.league_known or changed or not self.rate_known):
+                self.update_rate()
+            time.sleep(max(5, float(self.cfg.get("rate_refresh_minutes", 30))) * 60 if self.league_known else 60)
 
     KEEP_PRICES = True   # (not the craft overlay: it reads them when it needs them)
 
@@ -4353,6 +4345,10 @@ class App:
         self.busy = True
         self.pos = cursor_pos()
         try:
+            self.clip = self.root.clipboard_get()   # what you had copied: put back after the item is read
+        except Exception:
+            self.clip = ""
+        try:
             self.root.clipboard_clear()
             self.root.clipboard_append("")
         except Exception:
@@ -4373,12 +4369,24 @@ class App:
         except Exception:
             text = ""
         if "Rarity:" in text or "Item Class:" in text:   # Viscera (3.30) have no Rarity line
+            self.clip_back()
             self.price(text)
         elif time.time() < deadline:
             self.root.after(40, self.poll_clipboard, deadline)
         else:
             self.busy = False
+            if not text:   # (something newly copied meanwhile stays)
+                self.clip_back()
             self.show_text("Nothing copied", "Hover the mouse over an item first. If this keeps happening, check that the game is the active window.")
+
+    def clip_back(self):
+        """Put back the text you had copied before the check, unless it was an item too (then this item stays, as always)."""
+        if self.clip and "Rarity:" not in self.clip and "Item Class:" not in self.clip:
+            try:
+                self.root.clipboard_clear()
+                self.root.clipboard_append(self.clip)
+            except Exception:
+                pass
 
     def price(self, text):
         self.token += 1
@@ -4390,6 +4398,9 @@ class App:
             try:
                 if self.league is None:  # first check before the start-up detection finished
                     self.update_league()
+                if self.league is None:
+                    raise RuntimeError("Your league could not be found: the trade site is not answering. Try again in a minute, "
+                                       "or set \"league\" in poe_overlay_config.json.")
                 if not self.rate_known:  # first check before the background rate lookup succeeded: try once now
                     self.update_rate()
                 out = self.checker.check(text, self.league, self.rate, self.cfg["accounts"])
@@ -4397,6 +4408,9 @@ class App:
                     warn = "today's divine rate could not be read: using %g chaos per divine (%s)" % (
                         self.rate, "the last rate read" if self.rate_saved else "from the settings - may be far off")
                     out["notes"] = "; ".join(x for x in (out.get("notes"), warn) if x)
+                if not self.league_known:
+                    out["notes"] = "; ".join(x for x in ("your league could not be checked: these are %s prices" % self.league,
+                                                         out.get("notes")) if x)
                 self.q.put(("result", token, out))
             except Exception as e:
                 self.q.put(("error", token, str(e)))
