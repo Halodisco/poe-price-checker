@@ -20,7 +20,7 @@ Each part below is the code of one former file. THIS file is the one to edit: th
 """
 import os, subprocess, sys, types
 
-VERSION = "1.0.63"
+VERSION = "1.0.64"
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 _PARTS = {}
@@ -707,13 +707,18 @@ def vaal_tip(text, league, rate, name, lvl, q, corrupted, price):
     return "Vaal Orb gamble, can't be undone: %d in 8 leave it at %s, %s" % (8 - sum(w for w, _ in wins), left, ", ".join(x for _, x in wins))
 
 
+GEM_LISTED = 5   # a gem variant with this many listings counts, also when poe.ninja has few data points for it
+
+
 def gem_check(text, league, rate):
     """Skill / support gems: poe.ninja's price for the same gem, level, quality and corruption (no trade searches)."""
     lines = [l.strip() for l in text.splitlines() if l.strip()]
     i = next(n for n, l in enumerate(lines) if l.startswith("Rarity:"))
     name = lines[i + 1]
     # a Vaal gem has the NORMAL gem's name on top ("Grace") and its own ("Vaal Grace") further down, alone between two dashed lines
-    name = next((x[0] for x in ([l.strip() for l in s.splitlines() if l.strip()] for s in text.split("--------")[1:]) if len(x) == 1 and x[0].startswith("Vaal ")), name)
+    vaal = next((x[0] for x in ([l.strip() for l in s.splitlines() if l.strip()] for s in text.split("--------")[1:]) if len(x) == 1 and x[0].startswith("Vaal ")), None)
+    if vaal:   # (a transfigured one is "Vaal Ground Slam (Ground Slam of Earthshaking)" on poe.ninja)
+        name = "%s (%s)" % (vaal, name) if " of " in name and any(l.get("name") == "%s (%s)" % (vaal, name) for l in ninja_lines(league, "SkillGem")) else vaal
     lvl_m = next((re.match(r"Level:\s*(\d+)", l) for l in lines if re.match(r"Level:\s*\d+", l)), None)   # the gem's level comes before its requirements
     lvl = int(lvl_m.group(1)) if lvl_m else 1
     q_m = next((re.match(r"Quality:\s*\+?(\d+)%", l) for l in lines if l.startswith("Quality:")), None)
@@ -721,12 +726,17 @@ def gem_check(text, league, rate):
     corrupted = "Corrupted" in lines
     all_same = [l for l in ninja_lines(league, "SkillGem") if l.get("name") == name and bool(l.get("corrupted")) == corrupted
                 and l.get("gemLevel") == lvl]
-    # poe.ninja hides variants with few data points; use them only when nothing better exists (marked Low confidence below)
-    same = [l for l in all_same if (l.get("count") or 0) >= NINJA_MIN_COUNT] or all_same
-    # same quality, else the closest lower quality poe.ninja tracks (a 20/23 is priced like a 20/20), else the closest one
-    exact = [l for l in same if (l.get("gemQuality") or 0) == q]
-    lower = sorted((l for l in same if (l.get("gemQuality") or 0) < q), key=lambda l: -(l.get("gemQuality") or 0))
-    pick = (exact or lower or sorted(same, key=lambda l: abs((l.get("gemQuality") or 0) - q)) or [None])[0]
+    # poe.ninja hides variants with few data points; one with few points AND few listings is used only when nothing better exists
+    # (marked Low confidence below)
+    solid = lambda l: (l.get("count") or 0) >= NINJA_MIN_COUNT or (l.get("listingCount") or 0) >= GEM_LISTED
+    # never above a gem that is as good or better: the cheapest with at least my quality (review, 2026-12-25: a 21/0 Trinity was 856c,
+    # the 21/20's price, while its own entry said 28c), else the closest lower quality poe.ninja tracks (a 20/23 is priced like a 20/20)
+    up, down = ([l for l in all_same if ((l.get("gemQuality") or 0) >= q) == side] for side in (True, False))
+    pick = None
+    for pool in ([l for l in up if solid(l)], [l for l in down if solid(l)], up, down):
+        if pool:
+            pick = min(pool, key=lambda l: (l["chaosValue"], abs((l.get("gemQuality") or 0) - q)) if pool[0] in up else (-(l.get("gemQuality") or 0), 0))
+            break
     desc = "level %d, %d%% quality%s" % (lvl, q, ", corrupted" if corrupted else "")
     out = {"name": name, "base": "Gem: " + desc, "listings": [], "unmatched": [], "ignored": [], "dead": [], "left_out": [],
            "link": NINJA_PAGE % (urllib.parse.quote(league.lower().replace(" ", "")), "skill-gems", urllib.parse.quote(name)),
@@ -742,9 +752,12 @@ def gem_check(text, league, rate):
                                                           "" if pq == q else "; your quality %d%% is priced as %d%%" % (q, pq))
     out["confidence"] = "High" if out["total"] >= 20 and pq == q else "Medium"
     out["low_conf"] = ""
+    if out["total"] < 10 and (pick.get("count") or 0) < NINJA_MIN_COUNT:
+        out["confidence"] = "Low"
+        out["notes"] += "; only %d listed, so check the trade site too" % out["total"]
     if (pick.get("count") or 0) >= NINJA_MIN_COUNT:
         out["tip"] = vaal_tip(text, league, rate, name, lvl, q, corrupted, pick["chaosValue"])
-    if (pick.get("count") or 0) < NINJA_MIN_COUNT:
+    if not solid(pick):
         out["confidence"], out["low_conf"] = "Low", "poe.ninja has few data points for this gem (it hides it on its site)"
     return out
 
@@ -1361,31 +1374,55 @@ ONE = {"has # abyssal socket": "Has # Abyssal Sockets", "adds # small passive sk
        "leftmost # magic utility flask constantly applies its flask effect to you": "Leftmost # Magic Utility Flasks constantly apply their Flask Effects to you"}
 
 
+# uniques with a line that is fixed on the item but different from copy to copy (which notable, ring size, keystone, gem...): the line
+# that says which one mine is. poe.ninja has only one price for all of them (review, 2026-12-25: a Forbidden Flame with the notable
+# that sells for 10 divine was priced 6c, like any Forbidden Flame)
+VARIES = {"Forbidden Flame": r"allocates ", "Forbidden Flesh": r"allocates ", "Thread of Hope": r"only affects passives in ",
+          "Impossible Escape": r"passives?( skills)? in radius of ", "Megalomaniac": r"# added passive skill is ",
+          "Replica Dragonfang's Flight": r"\+# to level of all .* gems$", "Skin of the Lords": r"(?!sockets cannot)[^#]+$",
+          "Sublime Vision": r"[^#]+$", "Aul's Uprising": r".*reservation", "Split Personality": r"\+# to ",
+          "The Balance of Terror": r".*if you've cast ", "The Light of Meaning": r"passive skills in radius also grant "}
+
+
+def trade_id(i, lim=None):
+    """A search filter for one trade id; "id|number" is one choice of a list and is asked for as its option."""
+    sid, _, n = i.partition("|")
+    return {"id": sid, "value": {"option": int(n) if n.isdigit() else n}} if n else {"id": i, "value": lim} if lim else {"id": i}
+
+
 def version_rest(it, mods, league):
     """A unique with several versions (Bubonic Trail, Voices, Ralakesh's Impatience...): the lines that say which one mine is, each
     required in every search -> it["version_rest"]. They are fixed lines, and were skipped as "every copy has it": a 926c Bubonic
     Trail with 2 abyssal sockets was compared with the 2c ones with 1 (2026-12-21)."""
-    it["version_rest"], it["version_loose"] = [], []
+    it["version_rest"], it["version_loose"], it["version_lines"] = [], [], set()
     if it["rarity"] != "Unique":
         return
     base.ninja_warm(league)
     entries = [l for typ in base.NINJA_UNIQUE_TYPES for l in base.ninja_lines(league, typ)
                if l.get("name") == it["name"] and l.get("baseType") == it["base"] and not l.get("links")]
     tells = [base.line_pattern(x) for lines in (base.version_lines(entries) if len(entries) > 1 else []) for x in lines]
+    varies, found_own = VARIES.get(it["name"]), False
     for m in mods:
         if m["kind"] != "explicit" or m.get("foulborn"):
             continue
         num = bool(VERSION_NUM.match(m["key"].lower()))
-        if not num and not any(p.match(base.plain_line(m["line"])) for p in tells):
+        own = bool(varies and re.match(varies, m["key"].lower()))
+        if not num and not own and not any(p.match(base.plain_line(m["line"])) for p in tells):
             continue
-        ids = []
+        ids, found_own = [], found_own or own
+        radius = re.match(r"passives?(?: skills)? in radius of (.+?) can be allocated", m["line"].lower())
+        if own and radius:   # one stat of three lines on the site ("... can be Allocated / without being connected to your tree / Passage")
+            ids = [i for (k, ty), v in base._choices.items() if ty == "explicit" and "in radius of %s can be" % radius.group(1) in k for i in v]
         for k in (m["key"], ONE.get(m["key"].lower()), next((a for a, b in ONE.items() if b.lower() == m["key"].lower()), None)):
             ids += [i for i in (presence_ids(it, k, "explicit") if k else []) if i not in ids]
         if not ids:
             it["version_loose"].append(m["line"])
             continue
         v = {"value": {"min": m["vals"][0], "max": m["vals"][0]}} if num and m["vals"] else {}
-        it["version_rest"].append([dict({"id": i}, **v) for i in ids])
+        it["version_rest"].append([dict(trade_id(i), **v) for i in ids])
+        it["version_lines"] |= {m["line"].lower()} | ({"without being connected to your tree", "passage"} if own and radius else set())
+    if varies and not found_own:
+        it["version_loose"].append("the line that makes this copy different")
 
 
 def vestigial_keys(it, mods, ignored):
@@ -1602,6 +1639,8 @@ def key_stats(it, mods, role):
             # "33% reduced Bleed Duration on you": the site only has "#% increased", with -33 on such a jewel
             ids, mask, sign = presence_ids(it, m["key"], m["kind"]), None, 1
             flip = bool(ids)
+        if not ids and m["line"].lower() in it.get("version_lines", ()):
+            continue   # searched, as the line that says which version it is
         if not ids:
             ignored.append({"label": m["key"] + " (no trade stat)", "weight": 0})
             continue
@@ -2025,7 +2064,9 @@ def build(it, keys, mode, widen=1.0, need=None, near=False, also=None):
                 one = dict(e, value=v)
                 af[k] = ceiling_min(one) if mode == "ceiling" else min_only(one) if mode == "min" else window(one, widen)
         else:
-            f = [{"id": i, "value": lim} if lim else {"id": i} for i in e["ids"]]
+            if e["value"] is not None and e["ids"][0].startswith("explicit.pseudo_timeless_jewel"):
+                lim = {"min": int(e["value"]), "max": int(e["value"])}   # a seed: a higher one isn't better, it is another jewel
+            f = [trade_id(i, lim) for i in e["ids"]]
             if e.get("options"):   # a choice stat: the stat id with the number of the choice
                 f = [{"id": i, "value": {"option": o}} for i, o in zip(e["ids"], e["options"])]
             if e.get("fractured") or e.get("must") or e["kind"] == "enchant" or e is top_key or (also is not None and e is also):
@@ -2656,6 +2697,8 @@ def _check(text, league, rate, me="", craft=None, six=False, limit=None, main_on
         return exchange_price(text, league, rate)
     if re.search(r"^Item Class:\s*Viscera\s*$", text, re.M):
         return viscera_check(text, league, rate, me)
+    if re.search(r"^Unidentified\s*$", text, re.M):
+        raise ValueError("This item is unidentified. Identify it first, then check it again.")
     load_stats()
     it = base.parse_item(text)          # name, base, class, defences (at 20% quality), weapon DPS, links, corruption
     base.at_20_quality(it)
@@ -2762,8 +2805,13 @@ def _check(text, league, rate, me="", craft=None, six=False, limit=None, main_on
         plain = [k for k in keys if not k.get("special")]
         if plain and len(plain) < len(keys):
             steps.append((2.0, plain))
+        seed = next((k for k in keys if k["kind"] == "mod" and k["ids"][0].startswith("explicit.pseudo_timeless_jewel")), None)
+        if seed:
+            steps = [(1.0, keys), (1.0, [dict(k, value=None, label="any seed") if k is seed else k for k in keys])]
         found, trail, partial, mod_keys = [], [], {}, []
         for idx, (widen, ks) in enumerate(steps):
+            if seed and idx and found[0][0]:
+                break   # someone lists this very seed
             # at most 3 searches here (+ the ceiling): a unique with 4+ rolls and a corruption implicit could cost 6 (eleventh
             # review, 2026-12-11). Tight found nothing: "wider, same rolls" rarely finds any - go straight to one roll fewer.
             if len(found) >= 3 or full():
@@ -2811,6 +2859,8 @@ def _check(text, league, rate, me="", craft=None, six=False, limit=None, main_on
                  if it.get("vestigial_missing") else
                  "another version of this unique may be among these: the trade site can't search \"%s\"" % "; ".join(it["version_loose"])
                  if it.get("version_loose") and not it.get("version_rest") else "")
+    if not new_flow and seed and used_keys is not keys:
+        foul_note = "nobody lists your exact seed: this is the price of any seed, and a good one is worth far more"
     if foul_note:
         notes.append(foul_note)
     # ---- every listing fetched (all the steps + the ceiling) compared with mine on every stat: see "how close is a listing"
@@ -3366,6 +3416,9 @@ def ninja_check(out, rate):
     n, p = out.get("ninja_chaos"), out.get("suggested_chaos")
     if not n or not p or str(out.get("source", "")).startswith("poe.ninja"):
         return out
+    it = (out.get("_ctx") or {}).get("it") or {}
+    if it.get("name") in VARIES and it.get("version_rest"):
+        return out   # poe.ninja's number is for ANY version of it: far apart is normal (Impossible Escape: 10c, Mind Over Matter 23 divine)
     hi, lo = max(n, p), min(n, p)
     if hi > NINJA_GAP * lo and hi - lo >= GAP_CHAOS:
         msg = "poe.ninja has this unique at %s (any rolls), this price is %s: check before listing" % (fmt(n, rate), fmt(p, rate))
@@ -3422,8 +3475,9 @@ def exchange_price(text, league, rate):
         if not line or line.get("primaryValue") is None:
             continue
         each = line["primaryValue"]
-        out.update(suggested_chaos=round(each * stack, 1), fair_chaos=round(each * stack, 1), source="poe.ninja exchange price",
-                   notes="%s each x %d" % (fmt(each, rate) if each >= 1 else "%.2fc" % each, stack),
+        worth = round(each * stack, 1) if each * stack >= 0.1 else each * stack
+        out.update(suggested_chaos=worth, fair_chaos=worth, source="poe.ninja exchange price",
+                   notes="%s each x %d" % (fmt(each, rate) if each >= 10 else "%gc" % round(each, 1 if each >= 1 else 3), stack),
                    confidence="Medium", low_conf="", link="https://poe.ninja/poe1/economy/%s" % league.lower().replace(" ", ""))
         return out
     out["suggested_chaos"] = None
@@ -4197,7 +4251,7 @@ def build_content(out, rate, text=""):
     if src and not src.startswith(("middle of the 3 cheapest", "the cheapest of only", "judged from", "the cheapest listed as good")):
         c["label"] = src   # the engine's own wording for the unusual cases (capped / at least / poe.ninja / viscera rolls)
     if src.startswith("poe.ninja"):
-        c["side"] = "%d listed on poe.ninja" % total
+        c["side"] = "%d listed on poe.ninja" % total if total else ""   # (currency: poe.ninja gives no number)
     if c["label"] == "poe.ninja price":   # said next to the price
         c["label"] = ""
     if summary.startswith("nothing listed has all your"):   # said once: the price is a range or "at least", the rows show the weaker ones
