@@ -2,11 +2,12 @@ PoE Price Checker  (Path of Exile 1, Windows)
 =============================================
 
 START
-  1. Unzip this folder anywhere (e.g. Desktop) - keep it as its own folder, the checker saves its settings and logs in it.
+  1. Unzip this folder anywhere (e.g. Desktop) - keep it as its own folder, the checker saves its settings and a
+     few small working files in it.
   2. Double-click "PoE Price Checker.exe". On the first start it asks for your PoE account name (Name#1234) - optional,
      it is used to find your league and to ignore your own listings.
      Windows may show "Windows protected your PC" (the .exe is not signed): click "More info" -> "Run anyway".
-  3. Play PoE in "Windowed" or "Windowed Fullscreen" (not exclusive Fullscreen).
+  3. The game must be in English. Play PoE in "Windowed" or "Windowed Fullscreen" (not exclusive Fullscreen).
        Ctrl+D  over an item = price box
        Ctrl+F  over an item = craft advice (what a bench craft / 6-link adds after its cost; takes 10-20 s)
      Keep the black window open while you play; close it to stop.
@@ -27,5 +28,7 @@ UPDATES (patches)
   that, make a text file launcher.json next to the .exe with   {"update_url": "off"}   and delete it to get updates again.
 
 NOTES
+  It prices rares and uniques from trade site listings; gems, currency and divination cards use poe.ninja prices.
+  Magic and normal items are not supported.
   It searches the official trade site; it spaces its searches to stay under GGG's rate limits.
   Don't price-check very fast for long stretches, or the trade site may lock you out for a few minutes.
