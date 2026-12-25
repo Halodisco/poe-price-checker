@@ -20,7 +20,7 @@ Each part below is the code of one former file. THIS file is the one to edit: th
 """
 import os, subprocess, sys, types
 
-VERSION = "1.0.70"
+VERSION = "1.0.71"
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 _PARTS = {}
@@ -2317,7 +2317,9 @@ FEW_GOOD = 5           # fewer than this with all my stats, all clearly better: 
 SAME_LACK = 0.05      # two "missing one stat" groups this close in how much they lack: about equally important stats
 BETTER_MIN = 0.05  # at least this much better overall ("a bit better" in the box): mine is priced a step under it
 GOOD = 0.05        # as good as mine: at most this share worse overall (better by any amount) - the cheapest such sets the price
-FLOOR_ROWS = 5      # an "at least" price: this many different prices in the box
+HALF_LOW = 0.5      # a listing with less than this share of one of my key stats is missing it
+FLOOR_ROWS = 5      # a rare's box: up to this many different prices...
+JUMP = 5            # ...and up to two more while one row is over this many times the row above it
 ROOF_ROW = 10       # a far better item at more than this many times my price gets no row under an "at least" price
 FAR_BETTER = 0.5   # ...unless even the cheapest as-good one is this share better than mine: then it's only a roof
 UNDER_MAX = 1.5    # priced under a clearly better listing: its price / how much better it is, at most a third off (/ 1.5)
@@ -2590,6 +2592,42 @@ def judge(pool, cheapest=False, tops=()):
         if est(b) <= price:
             price, roof, used = est(b), b, [b]
     return {"price": price, "used": used, "near": near, "roof": roof}
+
+
+def fill_rows(rows, more, price, floor=False):
+    """The box's rows for a rare: one per price, plus listings that were read from `more` where the prices jump - it went from 5c straight
+    to 70c while 9c, 20c, 30c, 50c and 60c had been read (Glyph Branch, Armageddon Barb: your reports 2026-12-25). First the next price
+    above mine, then the middle of the biggest jump, again and again. floor: also the next prices up past the last row."""
+    rows, have = list(rows), {l["chaos"] for l in rows}
+    if not rows:
+        return rows
+    free = {}
+    for l in sorted(more, key=lambda l: (l["chaos"], l["worse"] - l["better"])):
+        if l["chaos"] > price and l["chaos"] not in have:
+            free.setdefault(l["chaos"], l)
+    def add(c):
+        l = free.pop(c)
+        r = 1 - l["worse"] + l["better"]
+        if not l.get("note"):
+            l["note"] = ("worse than yours" if r < 1 else "without one of your stats") if l.get("lacks_top") else \
+                "better: about %d%% better than yours" % round((r - 1) * 100) if r >= 1 + BETTER_MIN else \
+                "worse than yours" if r < 1 - BETTER_MIN else "about the same as yours"
+        rows.append(l)
+        have.add(c)
+    above = [c for c in free if c < max(have)]
+    if above and len(have) < FLOOR_ROWS and not any(price < c < min(above) for c in have):
+        add(min(above))
+    while len(have) < FLOOR_ROWS + 2:
+        at = sorted(have)
+        gaps = [(b / max(a, 1), a, b) for a, b in zip(at, at[1:]) if any(a < c < b for c in free)]
+        if not gaps or (len(have) >= FLOOR_ROWS and max(gaps)[0] <= JUMP):
+            break
+        _, a, b = max(gaps)
+        mid = math.sqrt(max(a, 1) * b)
+        add(min((c for c in free if a < c < b), key=lambda c: abs(math.log(c / mid))))
+    while floor and len(have) < FLOOR_ROWS and free:
+        add(min(free))
+    return sorted(rows, key=lambda l: l["chaos"])
 
 
 def step_over(c, rate):
@@ -3168,7 +3206,9 @@ def _check(text, league, rate, me="", craft=None, six=False, limit=None, main_on
                               and their_vec[k]["v"] > s["v"] + 1e-6 for k, s in mine_vec.items())
             l["lacks"] = missing_top(mine_vec, their_vec)
             l["lacks_top"] = l["lacks"] is not None
-            gone = [k for k, s in mine_vec.items() if s.get("key") and (s["v"] or 0) > 0 and not ((their_vec.get(k) or {}).get("v") or 0)]
+            # (under HALF_LOW of mine counts as missing too: 23% projectile speed next to my 51% from two mods - Armageddon Barb, your
+            # report 2026-12-25: 4c, under a 5c wand without its second one)
+            gone = [k for k, s in mine_vec.items() if s.get("key") and (s["v"] or 0) > 0 and ((their_vec.get(k) or {}).get("v") or 0) < HALF_LOW * s["v"]]
             l["missing"] = bool(gone)
             if l["missing"] and not l["lacks_top"]:
                 l["lacks"], l["lacks_top"] = gone[0], True
@@ -3201,6 +3241,18 @@ def _check(text, league, rate, me="", craft=None, six=False, limit=None, main_on
             close = [l for l in close if l["id"] not in lone]
             for l in lone.values():
                 l.pop("close", None)
+    # the same from any search: only one or two as good as mine, while at least LONE_WEAK read that lack one stat cost under a LONE_LOW-th
+    # of them (Hypnotic Cut, 2026-12-25: 45c from a single 46c jewel, while hundreds with two of its three stats are 1c)
+    if new_flow and mine_vec and not lone:
+        read = {l["id"]: l for f in found for l in f[1] if "worse" in l}
+        fine = {i: l for i, l in read.items() if not l["lacks_top"] and (l["worse"] <= GOOD or l.get("close") or 1 - l["worse"] + l["better"] >= 1)}
+        if 0 < len(fine) < 3:
+            low = min(l["chaos"] for l in fine.values())
+            if sum(1 for l in read.values() if l["lacks_top"] and l["chaos"] * LONE_LOW <= low) >= LONE_WEAK:
+                lone = fine
+                close = [l for l in close if l["id"] not in lone]
+                for l in lone.values():
+                    l.pop("close", None)
     by_close = bool(close)
     watch_q, watch_seen = like_q, like[:10]
     if by_close:
@@ -3459,14 +3511,8 @@ def _check(text, league, rate, me="", craft=None, six=False, limit=None, main_on
                 if l.get("cap") or l["chaos"] not in step:
                     one.append(l)
                     step.add(l["chaos"])
-            for l in sorted((l for l in pool.values() if l.get("lacks_top")), key=lambda l: (l["chaos"], -l["ratio"])):
-                if len(step) >= FLOOR_ROWS:
-                    break
-                if l["chaos"] not in step:
-                    l["note"] = "worse than yours" if l["ratio"] < 1 else "without one of your stats"
-                    one.append(l)
-                    step.add(l["chaos"])
-            like = sorted(one, key=lambda l: l["chaos"])
+            like = one
+            like = fill_rows(like, [l for l in pool.values() if l.get("lacks_top")], price, floor=True)
         for l in like:
             if not l.get("cap") and l["ratio"] >= 1.1:
                 l.update(more_mods=True, why="about %d%% better than yours" % round((l["ratio"] - 1) * 100))
@@ -3476,6 +3522,9 @@ def _check(text, league, rate, me="", craft=None, six=False, limit=None, main_on
     for c in ceiling + cl:   # (cl: a cap from any search since 1.0.32 - review 2026-12-16: the 5c listing that set it wasn't shown)
         if c.get("cap") and c["id"] not in shown:
             shown[c["id"]] = c
+    if it["rarity"] == "Rare" and mine_vec and price is not None and not (judged and judged.get("floor")):
+        read = {l["id"]: l for f in found for l in f[1] if "worse" in l and l["id"] not in shown}
+        shown = {l["id"]: l for l in fill_rows(shown.values(), read.values(), price)}
     # for the log: every listing looked at, so pricing changes can be replayed on past checks without trade searches (review,
     # 2026-12-10). Kept as references: the price marks (used / close / cap / match) are read when the line is written.
     # (new rare search: the ceiling IS the first search's listings - logged once)
@@ -3654,6 +3703,7 @@ def _check(text, league, rate, me="", craft=None, six=False, limit=None, main_on
 
 
 LONE = 2       # the next listing as good as mine is at least this many times the cheapest: the price rests on that one alone
+LONE_WEAK = 5  # (see `lone` in _check)
 LONE_LOW = 5   # ...this many times: Low confidence
 
 
