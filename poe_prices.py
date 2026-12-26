@@ -20,7 +20,7 @@ Each part below is the code of one former file. THIS file is the one to edit: th
 """
 import os, subprocess, sys, types
 
-VERSION = "1.0.72"
+VERSION = "1.0.73"
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 _PARTS = {}
@@ -1081,6 +1081,7 @@ def parse_mods(text):
         if l.startswith("{"):
             adv = True
             group += 1
+            l = re.sub(r'"[^"]*"', '""', l)   # not the mod's NAME: "of Enchanting" is cast speed on an abyss jewel (Hollow Arbiter, 2026-12-26)
             kind = "implicit" if "Implicit" in l else "crafted" if "Crafted" in l else "enchant" if "Enchant" in l else "explicit"
             special = kind == "implicit" and any(s in l for s in ("Corruption", "Eater of Worlds", "Searing Exarch"))
             t = re.search(r"\(Tier: (\d+)\)", l)
@@ -1135,6 +1136,7 @@ def other_wording(k):
     out = []
     for f, sign in ((lambda s: s.replace("metres", "metre"), 1), (lambda s: re.sub(r"\bhave #% to", "have +#% to", s), 1),
                     (lambda s: re.sub(r"\bnearby enemies$", "nearby enemy", s), 1),   # "target 2 additional nearby Enemies"
+                    (lambda s: re.sub(r"\bunique enemy is nearby$", "unique enemy is within 6 metres", s), 1),   # Morbid Barb's crit multiplier
                     (lambda s: re.sub(r"\b(have|cost) #(?= .*mana)", r"\1 +#", s), 1),   # "Skills have -7 to Total Mana Cost", "Cost -7 Mana"
                     (lambda s: re.sub(r"^-?# (?=.*(damage taken from|total mana cost of skills))", "+# ", s), 1),   # "-30 Physical Damage taken..."
                     (lambda s: s if ONE_MORE.match(s) else re.sub(r"\ban additional (\w+)", r"# additional \1s", s), -1),
@@ -1193,9 +1195,14 @@ def totals(it, mods):
     """{total name: value} and the set of mod keys that went into a total (those are not searched one by one)."""
     t, used, best_tier = defaultdict(float), set(), {}
     weapon, armour = it["class"] in WEAPON_CLASSES, it["class"] in ARMOUR
+    # a unique with a negative elemental res (Valyrium: +33% fire, -40% cold): each line on its own. As "total res 33" it couldn't match
+    # its own search: the site takes the -40 off (2026-12-26: five checks found none of 1300 copies)
+    minus = it["rarity"] == "Unique" and any((m["value"] or 0) < 0 and re.match(
+        r"#% to (all elemental resistances|(fire|cold|lightning) resistance)$", m["key"].lower()) for m in mods)
     for m in mods:
         k, v = m["key"].lower(), m["value"]
-        if v is None or m["kind"] == "enchant":
+        if v is None or m["kind"] == "enchant" or (minus and re.match(
+                r"\+#% to (all elemental|fire|cold|lightning)( and (fire|cold|lightning))? resistances?$", k)):
             continue
         hit, before = True, dict(t)
         if re.match(r"^\+#% to (fire|cold|lightning) resistance$", k):
@@ -1402,6 +1409,8 @@ def mod_weight(it, key, value):
         return 3.2   # "mana" in its text made it count as a small mana roll (Brood Heart, 2026-12-24)
     if is_jewel(it) and JEWEL_NICHE.search(k):
         return 1
+    if is_jewel(it) and k == "+#% to critical strike multiplier with elemental skills":
+        return 8   # 5 of 1141 life jewels with 12%+ of it ask 20c or less
     if it["class"] in ("Amulets", "Helmets", "Body Armours") and "reservation efficiency of skills" in k:
         return 7   # room for another aura: a mod these are bought for. "mana" in its text made it count as a small mana roll (2026-12-24)
     if it["class"] == "Amulets" and AMULET_DEF.search(k):
@@ -1661,6 +1670,8 @@ def key_stats(it, mods, role):
             ids = [gem_total_id(name)]
         else:
             wt = w.get(name, {"str": 2, "dex": 2, "int": 2}.get(name, 3))
+            if name == "critmulti" and every:
+                wt = 8   # sells a jewel as much as % life (2026-12-26: of 1909 with 6%+ life and 9%+ of it none ask 20c or less; it was 3)
             label = "%s %g" % (TOTAL_LABEL[name], v)
             ids = [TOTAL_IDS[name]]
         off = bool(role and off_type(role, TOTAL_LABEL.get(name, name)))
@@ -2207,7 +2218,7 @@ def socketed_jewellery(it):
     return it["class"] in ("Rings", "Amulets") and it.get("sockets", 0) > 0 and it["rarity"] != "Unique"
 
 
-def build(it, keys, mode, widen=1.0, need=None, near=False, also=None):
+def build(it, keys, mode, widen=1.0, need=None, near=False, also=None, free=False):
     """Trade query. mode 'like': every key stat inside its window. mode 'ceiling': every key stat at least mine, no maximum.
     need=N: of the mod / total stats, any N inside their window are enough (weapon DPS, defences, enchants still required)."""
     # "securable" = instant buyout only (merchant tabs: a price anyone can buy at, no whisper), as Awakened PoE Trade does by default
@@ -2247,7 +2258,7 @@ def build(it, keys, mode, widen=1.0, need=None, near=False, also=None):
     # 664 amulets, the 10 cheapest all without its +23% DoT multiplier - none comparable - so the 25c from the 3 with all four
     # stood, while ones missing only the minor lightning damage went for 1c). Keys come most valuable first.
     top_key = next((e for e in keys if e["kind"] in ("mod", "total") and not e.get("fractured") and not e.get("must")), None) \
-        if need is not None and need >= 2 else None
+        if need is not None and need >= 2 and not free else None   # free: none of them required (see _check)
     for e in keys:
         if e["kind"] == "defence_floor":   # same kind of base: my main defence type at least half of mine, in every search
             af[e["def"]] = {"min": e["value"]}
@@ -2565,14 +2576,17 @@ def judge(pool, cheapest=False, tops=()):
         # ailment avoidance at 1c set "at least 1c", while ones with it, missing only the life regen, start at 10c). A group needs
         # 3 listings to count unless it is the only one (one odd listing is no floor).
         groups = {}
-        for l in sorted(weak, key=lambda l: l["chaos"]):
+        for l in sorted(weak, key=lambda l: (l["chaos"], -l["ratio"], l["worse"])):   # (never by the site's order: see `top`)
             groups.setdefault(l.get("lacks"), []).append(l)
         # The floor is that group's CHEAPEST (was the middle of its 3 cheapest: 10c / 60c / 70c said "at least 60c" while one
         # like it sold for 10c - your rule: no skipping a cheap listing).
         cand = [g[:3] for g in groups.values() if len(g) >= 3]
         # no group of 3: the cheapest of all of them (reviewer, 2026-12-18: a single 300c listing missing another stat set
         # "at least 300c" next to 1c / 2c ones)
-        lows = max(cand, key=lambda g: (g[0]["chaos"], len(g))) if cand else sorted(weak, key=lambda l: l["chaos"])[:3]
+        # two groups starting at the same price: the one whose listings at that price are least like "better than mine", not the one the
+        # site happened to send first (Soul Desire, 2026-12-26: 10c or 45c from the same jewels, by the order of two 40c ones)
+        top = lambda g: max(l["ratio"] for l in g if l["chaos"] == g[0]["chaos"])
+        lows = max(cand, key=lambda g: (g[0]["chaos"], -top(g), -statistics.median(l["worse"] for l in g))) if cand else sorted(weak, key=lambda l: l["chaos"])[:3]
         if cand:
             # ...the dearer group only when what it lacks matters clearly LESS than what the cheaper groups lack (Corpse Urge).
             # Lacking stats about as important as each other (within SAME_LACK of my item's worth), the gap in price comes from
@@ -2714,7 +2728,9 @@ def _searches_save():
 def _run(q, league, me, rate, fetch=10, enough=None):
     res = base.call("POST", "/api/trade/search/" + urllib.parse.quote(league), {"query": q, "sort": {"price": "asc"}})
     out, now = [], datetime.now(timezone.utc)
-    ids = res.get("result", [])[:fetch]
+    ids = (res.get("result") or [])[:fetch] if isinstance(res, dict) else None
+    if ids is None or (ids and not res.get("id")):
+        raise RuntimeError("The trade site sent no usable answer (maintenance?) - try again in a few minutes")
     paths = ["/api/trade/fetch/%s?query=%s" % (",".join(ids[i:i + 10]), res["id"]) for i in range(0, len(ids), 10)]
     pages = base.call_all(paths) if len(paths) > 1 and not enough else None   # every page is needed: ask for them together
     for i, path in enumerate(paths):
@@ -2724,16 +2740,16 @@ def _run(q, league, me, rate, fetch=10, enough=None):
             if not r:
                 continue   # taken down since the search
             lst = r.get("listing") or {}
-            who = lst.get("account", {}).get("name", "").lower()
-            if not lst.get("price") or who in me or who.split("#")[0] in me:   # (also when "Name#1234" was typed as "Name")
+            who = ((lst.get("account") or {}).get("name") or "").lower()
+            if not lst.get("price") or not lst["price"].get("amount") or who in me or who.split("#")[0] in me:   # (also when "Name#1234" was typed as "Name")
                 continue
             c = base.to_chaos(lst["price"], rate)
             if c is None:
                 continue
             out.append({"id": r.get("id"), "text": "%g %s" % (lst["price"]["amount"], lst["price"]["currency"]), "chaos": c,
-                        "age_days": (now - datetime.fromisoformat(lst["indexed"].replace("Z", "+00:00"))).days,
+                        "age_days": (now - datetime.fromisoformat(lst["indexed"].replace("Z", "+00:00"))).days if lst.get("indexed") else 0,
                         "instant": "fee" in lst, "item": listing_item(r.get("item") or {}),
-                        "seller": (lst.get("account") or {}).get("name", "").lower()})
+                        "seller": who})
     out.sort(key=lambda l: l["chaos"])
     return res.get("total", 0), out, res.get("id", "")
 
@@ -3102,6 +3118,19 @@ def _check(text, league, rate, me="", craft=None, six=False, limit=None, main_on
             total, listings, sid = run(q, league, mine, rate, fetch=20)
             trail.append("only the fractured mod%s: %d" % (" + DPS / defences" if len(base_keys) > len(frac_keys) else "", total))
             found.append((total, listings, sid, 1.0, base_keys, q))
+        if not full() and not any(f[1] for f in found) and not frac_keys and mod_keys and not craft and not main_only and limit is None:
+            # nothing at all, so "price this one manually" (Dusk Mitts, Vortex Call, Doom Crown, 2026-12-26): first my best stat alone, then
+            # all but one of my stats, whichever. What they find lacks something of mine, so it only says "at least"
+            tries = [(build(it, [k for k in keys if k is mod_keys[0] or k["kind"] == "enchant" or k.get("must")], "min"), "only %s" % mod_keys[0]["label"])]
+            if k_mods >= 2:
+                tries.append((build(it, [k for k in keys if k["kind"] not in ("weapon", "defence")], "min", need=k_mods - 1, free=True), "any %d of the %d key stats" % (k_mods - 1, k_mods)))
+            elif any(k["kind"] in ("weapon", "defence") for k in keys):   # one stat besides its DPS / defences: those alone
+                tries.append((build(it, [k for k in keys if k is not mod_keys[0]], "min"), "without %s" % mod_keys[0]["label"]))
+            for q, label in tries:
+                if full() or any(q == f[5] for f in found):
+                    continue
+                if go(q, label, enough=10) and found[-1][1]:
+                    break
         best = next((f for f in found if len(f[1]) >= MIN_LIKE), None) or next((f for f in found if len(f[1]) >= 3), None) or max(found, key=lambda f: len(f[1]))
         total, like, sid, widen, used_keys, like_q = best
         left_out = []
@@ -3307,7 +3336,8 @@ def _check(text, league, rate, me="", craft=None, six=False, limit=None, main_on
                     gp[l["id"]] = l
                     if si is not None:
                         gstep[l["id"]] = si
-        good = sorted((l for l in gp.values() if l["id"] not in lone), key=lambda l: l["chaos"])
+        # equally cheap: the one most like mine first, not the site's order (Dragon Nails, 2026-12-26: 10c or 20c from three at 30c)
+        good = sorted((l for l in gp.values() if l["id"] not in lone), key=lambda l: (l["chaos"], l["better"]))
     if good and good[0]["better"] > FAR_BETTER:
         # ...and when every listing with all my stats is FAR better (Glyph Branch, 2026-12-19: one 2 div wand 82% better was
         # the only one, so mine came out 1.5 div), those are only a roof: the judgement below gives "at least" from the
@@ -4961,9 +4991,13 @@ def load_config():
         for k in ("chaos_per_divine", "auto_close_seconds", "rate_refresh_minutes"):
             if k in d and k in DEFAULTS:
                 float(d[k])   # a word there would stop the program: a mistake like any other
+        if "chaos_per_divine" in d and not 0 < float(d["chaos_per_divine"]) < math.inf:
+            raise ValueError("chaos_per_divine must be more than 0")
         for k in ("hotkey", "accounts", "league"):
             if k in d:
-                d[k] = str(d[k] if d[k] is not None else "")
+                d[k] = str(d[k] if d[k] is not None else "").strip()
+        if not d.get("league", "auto"):
+            d["league"] = "auto"
         cfg.update(d)
     except FileNotFoundError:
         try:
