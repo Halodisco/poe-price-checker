@@ -20,7 +20,7 @@ Each part below is the code of one former file. THIS file is the one to edit: th
 """
 import os, subprocess, sys, types
 
-VERSION = "1.0.71"
+VERSION = "1.0.72"
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 _PARTS = {}
@@ -1352,7 +1352,9 @@ WEIGHTS = {
     "Helmets": dict(_DEF, suppress=6),
     "Body Armours": dict(_DEF, suppress=9),
     "Shields": dict(_DEF, suppress=8, spelldmg=6, critmulti=5),
-    "Rings": dict(_DEF, atkspeed=6, castspeed=6, critmulti=6, spelldmg=5),
+    # chaos res on a ring counts as much as elemental res (2026-12-26: the ten cheapest life + res rings 1c, with 15+ chaos res up to 5c;
+    # 10 of 19 logged rings with it from 5c, 19 of 84 without)
+    "Rings": dict(_DEF, chaosres=8, atkspeed=6, castspeed=6, critmulti=6, spelldmg=5),
     "Amulets": dict(_DEF, critmulti=8, spelldmg=7, castspeed=6, atkspeed=6),
     "Belts": dict(_DEF, str=3),
     "Quivers": dict(_DEF, critmulti=8, atkspeed=6),
@@ -1385,6 +1387,13 @@ JEWEL_NICHE = re.compile(r"while holding a shield|while wielding a staff|^totems
                          r"|(shock|freeze|chill|ignite) duration on enemies|effect of chill on you")
 
 
+# Checked live, 2026-12-26, on amulets with crit chance, crit multiplier and res: 24% of all ask 50c or less, 32% of those with 33%+
+# evasion, 24% with 33%+ armour (buyers don't pay for either; they set Behemoth Idol's price), 19% with flat physical (4% ask 20c or
+# less, 11% of all: worth a little). On rings the ten cheapest with flat physical were 1c, like those without.
+AMULET_DEF = re.compile(r"^#% increased (armour|evasion rating)$")
+PHYS_W = {"Rings": 3, "Amulets": 4}
+
+
 def mod_weight(it, key, value):
     k = key.lower()
     if base.is_filler(key, value, it["class"]):
@@ -1395,6 +1404,10 @@ def mod_weight(it, key, value):
         return 1
     if it["class"] in ("Amulets", "Helmets", "Body Armours") and "reservation efficiency of skills" in k:
         return 7   # room for another aura: a mod these are bought for. "mana" in its text made it count as a small mana roll (2026-12-24)
+    if it["class"] == "Amulets" and AMULET_DEF.search(k):
+        return 2   # not searched, also at tier 1
+    if it["class"] in PHYS_W and k == "adds # to # physical damage to attacks":
+        return PHYS_W[it["class"]]
     for rx, w in MOD_W:
         if rx.search(k):
             return w
@@ -2158,6 +2171,10 @@ def min_only(e):
     if not dec and abs(v) < 5:
         return {"min": int(v)}
     x = v - (1 - MIN_SHARE) * abs(rng[1] - rng[0]) if rng and rng[0] != rng[1] else v * MIN_SHARE
+    if e.get("kind") == "mod" and v >= 10:
+        # a narrow tier (33-36%): 15% of it is half a point, so 36% evasion was searched from 35 and a 10c amulet with 33 was never seen
+        # (Behemoth Idol, 2026-12-25). A roll within CLOSE_TOL counts as the same when compared, so it is searched too
+        x = min(x, v * (1 - CLOSE_TOL) if dec else math.ceil(v * (1 - CLOSE_TOL) - 1e-9))
     if e.get("kind") in ("mod", "total") and v > 0:
         # your rule, 2026-12-18: a rare's stat at most 5 points below mine (89 life searched from 75 let much weaker items in).
         # Weapon DPS and armour / evasion / ES (hundreds) keep the share above: 5 of 800 would match nothing.
@@ -2314,6 +2331,7 @@ CLOSE = 0.2        # close match: at most this share worse AND at most this shar
 FLOOR_CHECK_MIN = 20   # an "at least" this high (chaos)...
 FLOOR_CHECK_FEW = 5    # ...from fewer listings than this missing one stat: check my top stat alone (see judged)
 FEW_GOOD = 5           # fewer than this with all my stats, all clearly better: only a ceiling (see good)
+LESS_LACK = 0.03      # a "missing one stat" group lacks clearly less than another: this much
 SAME_LACK = 0.05      # two "missing one stat" groups this close in how much they lack: about equally important stats
 BETTER_MIN = 0.05  # at least this much better overall ("a bit better" in the box): mine is priced a step under it
 GOOD = 0.05        # as good as mine: at most this share worse overall (better by any amount) - the cheapest such sets the price
@@ -2565,8 +2583,17 @@ def judge(pool, cheapest=False, tops=()):
             # ...but not when mine is at least as good overall as the dearer one that would set it: then the gap is not from its other
             # mods, and mine is worth more than it (Corpse Urge, 2026-12-25: 10c from boots without its ailment avoidance, while ones
             # with it that lack only the life regen start at 70c)
-            if same and min(l["ratio"] for l in lows if l["chaos"] == lows[0]["chaos"]) > 1:
+            # (one of them at that price is enough: Dread Circle, 2026-12-26, went from 2c to 25c over a second 20c ring 1% under mine)
+            if same and max(l["ratio"] for l in lows if l["chaos"] == lows[0]["chaos"]) > 1:
                 lows = min(same, key=lambda g: g[0]["chaos"])
+            # ...and never a dearer group when one lacking clearly LESS of mine is cheaper: that one is closer to mine (Behemoth Idol,
+            # 2026-12-25: "at least 1.25 div" from amulets without its crit chance, while ones lacking only its evasion start at 25c)
+            nearer = [g for g in cand if g[0]["chaos"] < lows[0]["chaos"] and wv(g) < wv(lows) - LESS_LACK]
+            if nearer:
+                # the group lacking the least; of those about as close, the cheapest (Behemoth Idol: without its armour 10c, without its
+                # evasion 25c, both lack the same share; Foe Spell: without its strength 2c, not the 1c ones without its lightning)
+                least = min(wv(g) for g in nearer)
+                lows = min((g for g in nearer if wv(g) <= least + LESS_LACK), key=lambda g: g[0]["chaos"])
         if cheapest:   # the extra "most important stat alone" search ran (see FLOOR_CHECK): the cheapest of all of them
             lows = sorted(weak, key=lambda l: l["chaos"])[:3]
         better = sorted([l for l in full if l["worse"] <= CLOSE], key=lambda l: l["chaos"])
@@ -3021,7 +3048,9 @@ def _check(text, league, rate, me="", craft=None, six=False, limit=None, main_on
             total, listings, sid = run(q, league, mine, rate, fetch=20, enough=enough)
             trail.append("%s: %d" % (label, total))
             found.append((total, listings, sid, 1.0, keys, q))
-            return total
+            # my own listing is in the site's count but isn't one to compare with (Sorrow Band, 2026-12-25: 5 "like mine", one of them
+            # mine and the rest 100c+, so the 146 lacking one stat from 15c were never looked at)
+            return min(total, len(listings)) if total <= MIN_LIKE + 1 else total
 
         got = go(build(it, keys, "min"), "%d key stats, each at least ~85%% of yours" % n_real)
         ceiling = list(found[0][1])   # all about as good as mine or better: they cap the price (when not worse elsewhere)
@@ -3241,14 +3270,18 @@ def _check(text, league, rate, me="", craft=None, six=False, limit=None, main_on
             close = [l for l in close if l["id"] not in lone]
             for l in lone.values():
                 l.pop("close", None)
-    # the same from any search: only one or two as good as mine, while at least LONE_WEAK read that lack one stat cost under a LONE_LOW-th
+    # the same from any search: only a few (under MIN_LIKE) as good as mine, while at least LONE_WEAK read that lack one stat cost under a LONE_LOW-th
     # of them (Hypnotic Cut, 2026-12-25: 45c from a single 46c jewel, while hundreds with two of its three stats are 1c)
     if new_flow and mine_vec and not lone:
         read = {l["id"]: l for f in found for l in f[1] if "worse" in l}
         fine = {i: l for i, l in read.items() if not l["lacks_top"] and (l["worse"] <= GOOD or l.get("close") or 1 - l["worse"] + l["better"] >= 1)}
-        if 0 < len(fine) < 3:
+        if 0 < len(fine) < MIN_LIKE:
             low = min(l["chaos"] for l in fine.values())
-            if sum(1 for l in read.values() if l["lacks_top"] and l["chaos"] * LONE_LOW <= low) >= LONE_WEAK:
+            # far cheaper: a fifth of it; or two thirds, when it lacks only a small stat and is clearly better otherwise (Rune Branch,
+            # 2026-12-26: 45c from one wand, while nine 28-59% better ones without its cold damage ask 5-40c)
+            far = lambda l: l["chaos"] * LONE_LOW <= low or (
+                l["worse"] <= CAP_WORSE and 1 - l["worse"] + l["better"] >= 1 + CLOSE and l["chaos"] * 1.5 <= low)
+            if sum(1 for l in read.values() if l["lacks_top"] and l["worse"] <= 0.5 and low - l["chaos"] >= GAP_CHAOS and far(l)) >= LONE_WEAK:
                 lone = fine
                 close = [l for l in close if l["id"] not in lone]
                 for l in lone.values():
